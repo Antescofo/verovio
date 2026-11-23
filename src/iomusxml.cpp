@@ -10,6 +10,8 @@
 //----------------------------------------------------------------------------
 
 #include <cassert>
+#include <iterator>
+#include <limits>
 #include <numeric>
 #include <regex>
 #include <sstream>
@@ -47,6 +49,7 @@
 #include "label.h"
 #include "labelabbr.h"
 #include "layer.h"
+#include "layerdef.h"
 #include "lb.h"
 #include "lv.h"
 #include "mdiv.h"
@@ -321,7 +324,7 @@ void MusicXmlInput::InsertClefToLayer(Staff *staff, Layer *layer, Clef *clef, in
                 const int actualScoreOnSet = start->first;
                 auto end = m_layerTimes.at(otherLayer).upper_bound(actualScoreOnSet);
                 LayerElement *layerElement = (--end)->second;
-                this->InsertClefIntoObject(layerElement, clefToAdd, otherLayer, scoreOnset, true);
+                this->InsertClefIntoObject(layerElement, clefToAdd, otherLayer, actualScoreOnSet, true);
             }
         }
     }
@@ -332,7 +335,6 @@ void MusicXmlInput::InsertClefIntoObject(
 {
     if (layerElement->GetParent()->Is(LAYER)) {
         this->InsertClefIntoObject(layer, clef, layerElement, insertAfter);
-        m_layerTimes.at(layer).emplace(scoreOnset, clef);
     }
     else {
         Object *parent = layerElement->GetParent();
@@ -343,6 +345,7 @@ void MusicXmlInput::InsertClefIntoObject(
             this->InsertClefIntoObject(parent, clef, layerElement, insertAfter);
         }
     }
+    if (insertAfter) m_layerTimes.at(layer).emplace(scoreOnset, clef);
 }
 
 void MusicXmlInput::InsertClefIntoObject(Object *parent, Clef *clef, Object *layerElement, bool insertAfter)
@@ -785,7 +788,7 @@ void MusicXmlInput::PrintMetronome(pugi::xml_node metronome, Tempo *tempo)
 {
     std::string rawText;
 
-    const Text *tempoText = vrv_cast<const Text *>(tempo->FindDescendantByType(TEXT, 1));
+    const Text *tempoText = vrv_cast<const Text *>(tempo->FindDescendantByType(TEXT, 2));
     if (tempoText) {
         // if there is a tempo text, insert a space
         std::string tempoString = UTF32to8(tempoText->GetText());
@@ -1064,10 +1067,11 @@ bool MusicXmlInput::ReadMusicXml(pugi::xml_node root)
         }
         else if (IsElement(xpathNode.node(), "score-part")) {
             // get the attributes element of the first measure of the part
-            const std::string partId = xpathNode.node().attribute("id").as_string();
-            std::string xpath = StringFormat("/score-partwise/part[@id='%s']/measure[1]", partId.c_str());
-            pugi::xpath_node partFirstMeasure = root.select_node(xpath.c_str());
-            if (!partFirstMeasure.node().child("attributes")) {
+            const pugi::xml_node scorePart = xpathNode.node();
+            const std::string partId = scorePart.attribute("id").as_string();
+            const pugi::xml_node part = root.find_child_by_attribute("part", "id", partId.c_str());
+            const pugi::xml_node partFirstMeasure = part.child("measure");
+            if (!partFirstMeasure.child("attributes")) {
                 LogWarning("MusicXML import: Could not find the 'attributes' element in the first "
                            "measure of part '%s'",
                     partId.c_str());
@@ -1124,18 +1128,20 @@ bool MusicXmlInput::ReadMusicXml(pugi::xml_node root)
                     }
                 }
             }
-            if (midiInstrument && !m_instrdef) {
-                m_instrdef = new InstrDef;
-                m_instrdef->SetMidiInstrname(m_instrdef->AttMidiInstrument::StrToMidinames(
-                    midiInstrument.child("midi-name").text().as_string()));
+            // Part identity is independent of its optional MIDI settings.
+            InstrDef *instrDef = new InstrDef();
+            if (!partId.empty()) instrDef->SetID(partId);
+            if (midiInstrument) {
+                instrDef->SetMidiInstrname(
+                    instrDef->AttMidiInstrument::StrToMidinames(midiInstrument.child("midi-name").text().as_string()));
                 pugi::xml_node midiChannel = midiInstrument.child("midi-channel");
-                if (midiChannel) m_instrdef->SetMidiChannel(midiChannel.text().as_int() - 1);
+                if (midiChannel) instrDef->SetMidiChannel(midiChannel.text().as_int() - 1);
                 // pugi::xml_node midiPan = midiInstrument.child("pan");
                 // if (midiPan) instrdef->SetMidiPan(midiPan.text().as_int());
                 pugi::xml_node midiProgram = midiInstrument.child("midi-program");
-                if (midiProgram) m_instrdef->SetMidiInstrnum(midiProgram.text().as_int() - 1);
+                if (midiProgram) instrDef->SetMidiInstrnum(midiProgram.text().as_int() - 1);
                 pugi::xml_node midiVolume = midiInstrument.child("volume");
-                if (midiVolume) m_instrdef->SetMidiVolume(midiVolume.text().as_int());
+                if (midiVolume) instrDef->SetMidiVolume(midiVolume.text().as_int());
             }
             // MIDI keys of unpitched notes, only for parts playing on the percussion channel 10
             const pugi::xpath_node_set midiInstruments = xpathNode.node().select_nodes("midi-instrument");
@@ -1148,9 +1154,10 @@ bool MusicXmlInput::ReadMusicXml(pugi::xml_node root)
             }
             // create the staffDef(s)
             StaffGrp *partStaffGrp = new StaffGrp();
-            partStaffGrp->SetID(partId.c_str());
             const short int nbStaves
-                = ReadMusicXmlPartAttributesAsStaffDef(partFirstMeasure.node(), partStaffGrp, staffOffset);
+                = ReadMusicXmlPartAttributesAsStaffDef(partFirstMeasure, partStaffGrp, staffOffset, instrDef);
+            if (!instrDef->GetParent()) delete instrDef;
+            this->ReadMusicXmlLayerInstruments(scorePart, part, partStaffGrp, nbStaves, staffOffset);
             // if we have more than one staff in the part we create a new staffGrp
             if (nbStaves > 1) {
                 partStaffGrp->SetBarThru(BOOLEAN_true);
@@ -1166,14 +1173,7 @@ bool MusicXmlInput::ReadMusicXml(pugi::xml_node root)
                 delete partStaffGrp;
             }
 
-            // find the part and read it
-            xpath = StringFormat("/score-partwise/part[@id='%s']", partId.c_str());
-            pugi::xpath_node part = root.select_node(xpath.c_str());
-            if (!part) {
-                LogWarning("MusicXML import: Could not find the part '%s'", partId.c_str());
-                continue;
-            }
-            this->ReadMusicXmlPart(part.node(), section, nbStaves, staffOffset);
+            this->ReadMusicXmlPart(part, section, nbStaves, staffOffset);
             // increment the staffOffset for reading the next part
             staffOffset += nbStaves;
         }
@@ -1449,6 +1449,14 @@ void MusicXmlInput::CreateExpansion(Section *section)
     }
 }
 
+void MusicXmlInput::UpdateMeasureDuration()
+{
+    // A <time> without <beat-type> (senza-misura) leaves m_meterUnit at 0
+    m_measureDuration = ((m_ppq > 0) && (m_meterUnit > 0) && (m_meterTotalCount > 0))
+        ? 4.0 * m_ppq * m_meterTotalCount / m_meterUnit
+        : 0.0;
+}
+
 void MusicXmlInput::ReadMusicXmlTitle(pugi::xml_node root)
 {
     assert(root);
@@ -1539,10 +1547,11 @@ void MusicXmlInput::ReadMusicXmlTitle(pugi::xml_node root)
 }
 
 short int MusicXmlInput::ReadMusicXmlPartAttributesAsStaffDef(
-    pugi::xml_node node, StaffGrp *staffGrp, const short int staffOffset)
+    pugi::xml_node node, StaffGrp *staffGrp, const short int staffOffset, InstrDef *instrDef)
 {
     assert(node);
     assert(staffGrp);
+    assert(instrDef);
 
     // First get the number of staves in the part
     short int nbStaves = 1;
@@ -1553,10 +1562,9 @@ short int MusicXmlInput::ReadMusicXmlPartAttributesAsStaffDef(
     if (nbStaves > 1) {
         if (m_label) staffGrp->AddChild(m_label);
         if (m_labelAbbr) staffGrp->AddChild(m_labelAbbr);
-        if (m_instrdef) staffGrp->AddChild(m_instrdef);
+        staffGrp->AddChild(instrDef);
         m_label = NULL;
         m_labelAbbr = NULL;
-        m_instrdef = NULL;
     }
 
     bool attributesRead = false;
@@ -1590,13 +1598,11 @@ short int MusicXmlInput::ReadMusicXmlPartAttributesAsStaffDef(
                 staffDef = new StaffDef();
                 staffDef->SetN(i + 1 + staffOffset);
                 if (nbStaves == 1) {
-                    staffDef->SetID(staffGrp->GetID());
                     if (m_label) staffDef->AddChild(m_label);
                     if (m_labelAbbr) staffDef->AddChild(m_labelAbbr);
-                    if (m_instrdef) staffDef->AddChild(m_instrdef);
+                    staffDef->AddChild(instrDef);
                     m_label = NULL;
                     m_labelAbbr = NULL;
-                    m_instrdef = NULL;
                 }
                 staffGrp->AddChild(staffDef);
                 // set initial octave shift
@@ -1628,6 +1634,7 @@ short int MusicXmlInput::ReadMusicXmlPartAttributesAsStaffDef(
             if (key) {
                 KeySig *meiKey = ConvertKey(key.node());
                 staffDef->AddChild(meiKey);
+                m_keyAlteredPitches[staffDef->GetN()] = ConvertKeyAlteredPitches(key.node());
                 if (staffDef->GetNotationtype() == NOTATIONTYPE_tab_guitar) meiKey->IsAttribute(true);
             }
 
@@ -1749,6 +1756,7 @@ short int MusicXmlInput::ReadMusicXmlPartAttributesAsStaffDef(
             if (divisions) {
                 m_ppq = divisions.node().text().as_int();
                 staffDef->SetPpq(m_ppq);
+                this->UpdateMeasureDuration();
             }
             // measure style
             pugi::xpath_node measureSlash = child.select_node("measure-style/slash");
@@ -1759,6 +1767,59 @@ short int MusicXmlInput::ReadMusicXmlPartAttributesAsStaffDef(
     }
 
     return nbStaves;
+}
+
+void MusicXmlInput::ReadMusicXmlLayerInstruments(
+    pugi::xml_node scorePart, pugi::xml_node part, StaffGrp *staffGrp, int nbStaves, int staffOffset)
+{
+    if (!scorePart.child("score-instrument")) return;
+
+    using StaffVoice = std::pair<int, int>;
+    std::map<StaffVoice, std::set<std::string>> instrumentsByLayer;
+    for (pugi::xml_node measure : part.children("measure")) {
+        for (pugi::xml_node note : measure.children("note")) {
+            if (note.child("unpitched")) continue;
+            const int staffNumber = note.child("staff").text().as_int(1);
+            const int voiceNumber = note.child("voice").text().as_int(1);
+            if (staffNumber < 1 || staffNumber > nbStaves || voiceNumber < 1
+                || voiceNumber > std::numeric_limits<short>::max()) {
+                continue;
+            }
+            const pugi::xml_node firstInstrument = note.child("instrument");
+            if (!firstInstrument && note.child("rest")) continue;
+
+            std::set<std::string> &instruments = instrumentsByLayer[{ staffNumber, voiceNumber }];
+            // An unassigned pitched note or multiple instrument references cannot define a single layer instrument.
+            if (!firstInstrument) instruments.insert("");
+            for (pugi::xml_node instrument : note.children("instrument")) {
+                instruments.insert(instrument.attribute("id").as_string());
+            }
+        }
+    }
+
+    // A score instrument shared by multiple voices cannot be copied to multiple instrDefs with the same XML ID.
+    std::map<std::string, int> layersByInstrument;
+    for (const std::pair<const StaffVoice, std::set<std::string>> &entry : instrumentsByLayer) {
+        for (const std::string &id : entry.second) ++layersByInstrument[id];
+    }
+    for (const std::pair<const StaffVoice, std::set<std::string>> &entry : instrumentsByLayer) {
+        if (entry.second.size() != 1) continue;
+        const std::string &id = *entry.second.begin();
+        if (id.empty() || id == scorePart.attribute("id").as_string() || layersByInstrument.at(id) != 1) continue;
+        const pugi::xml_node scoreInstrument = scorePart.find_child_by_attribute("score-instrument", "id", id.c_str());
+        if (!scoreInstrument) continue;
+
+        AttNIntegerComparison matchStaff(STAFFDEF, entry.first.first + staffOffset);
+        StaffDef *staffDef = vrv_cast<StaffDef *>(staffGrp->FindDescendantByComparison(&matchStaff, 1));
+        if (!staffDef) continue;
+        LayerDef *layerDef = new LayerDef();
+        layerDef->SetN(entry.first.second);
+        InstrDef *instrDef = new InstrDef();
+        instrDef->SetID(id);
+        instrDef->SetLabel(scoreInstrument.child("instrument-name").text().as_string());
+        if (!layerDef->AddChild(instrDef)) delete instrDef;
+        if (!staffDef->AddChild(layerDef)) delete layerDef;
+    }
 }
 
 void MusicXmlInput::ReadMusicXMLMeterSig(const pugi::xml_node &time, Object *parent)
@@ -1773,6 +1834,8 @@ void MusicXmlInput::ReadMusicXMLMeterSig(const pugi::xml_node &time, Object *par
         meterSigGrp->SetFunc(interchangeable ? meterSigGrpLog_FUNC_interchanging : meterSigGrpLog_FUNC_mixed);
 
         std::tie(m_meterCount, m_meterUnit) = this->GetMeterSigGrpValues(time, meterSigGrp);
+        // The counts are all in m_meterUnit
+        m_meterTotalCount = std::accumulate(m_meterCount.begin(), m_meterCount.end(), 0);
         if (interchangeable) {
             std::tie(std::ignore, std::ignore) = this->GetMeterSigGrpValues(interchangeable.node(), meterSigGrp);
         }
@@ -1806,6 +1869,7 @@ void MusicXmlInput::ReadMusicXMLMeterSig(const pugi::xml_node &time, Object *par
             meterSig->SetCount({ m_meterCount, m_meterSign });
             m_meterUnit = beatType.text().as_int();
             meterSig->SetUnit(m_meterUnit);
+            m_meterTotalCount = meterSig->GetTotalCount();
         }
         else if (time.child("senza-misura")) {
             if (time.child("senza-misura").text()) {
@@ -1820,6 +1884,7 @@ void MusicXmlInput::ReadMusicXMLMeterSig(const pugi::xml_node &time, Object *par
         }
         parent->AddChild(meterSig);
     }
+    this->UpdateMeasureDuration();
 }
 
 bool MusicXmlInput::ReadMusicXmlPart(pugi::xml_node node, Section *section, short int nbStaves, short int staffOffset)
@@ -1931,8 +1996,12 @@ bool MusicXmlInput::ReadMusicXmlMeasure(
     bool isMRestInOtherSystem = (mrestPositonIter != m_multiRests.end());
     int multiRestStaffNumber = 1;
 
+    // the furthest point reached in the measure: the file may end it after a <backup> (e.g. to a chord symbol)
+    int durMax = 0;
+
     // read the content of the measure
     for (pugi::xml_node child : node) {
+        durMax = std::max(durMax, m_durTotal);
         // first check if there is a multi measure rest
         if (child.select_node(".//multiple-rest")) {
             const pugi::xml_node multiRestNode = child.select_node(".//multiple-rest").node();
@@ -1996,10 +2065,8 @@ bool MusicXmlInput::ReadMusicXmlMeasure(
     }
 
     // set metcon to false for pickup measures
-    int measureTotal = m_ppq * 4;
-    for (const int &num : m_meterCount) measureTotal *= num;
-    measureTotal /= m_meterUnit;
-    if (m_durTotal && m_durTotal != measureTotal) {
+    durMax = std::max(durMax, m_durTotal);
+    if (durMax && (m_measureDuration > 0) && (std::abs(durMax - m_measureDuration) > 0.001)) {
         measure->SetMetcon(BOOLEAN_false);
     }
 
@@ -2079,6 +2146,7 @@ void MusicXmlInput::ReadMusicXmlAttributes(pugi::xml_node node, Section *section
         // we'll only convert this to MEI if it actually changes
         divisionChange = (m_ppq != divisions.text().as_int());
         m_ppq = divisions.text().as_int();
+        this->UpdateMeasureDuration();
     }
 
     // read clef changes as MEI clef and add them to the stack
@@ -2094,6 +2162,17 @@ void MusicXmlInput::ReadMusicXmlAttributes(pugi::xml_node node, Section *section
             m_clefChangeQueue.push_back(musicxml::ClefChange(
                 m_measureCounts.at(measure), staff, m_currentLayer, meiClef, m_durTotal, afterBarline));
             m_clefChanged++;
+        }
+    }
+
+    // keep track of the pitches altered by key changes, a key without number applies to all staves
+    for (pugi::xml_node keyNode : node.children("key")) {
+        const int keyStaffNum = keyNode.attribute("number").as_int();
+        for (int i = 0; i < measure->GetChildCount(STAFF); ++i) {
+            if ((keyStaffNum > 0) && (keyStaffNum != i + 1)) continue;
+            Staff *staff = vrv_cast<Staff *>(measure->GetChild(i, STAFF));
+            assert(staff);
+            m_keyAlteredPitches[staff->GetN()] = ConvertKeyAlteredPitches(keyNode);
         }
     }
 
@@ -2121,6 +2200,7 @@ void MusicXmlInput::ReadMusicXmlAttributes(pugi::xml_node node, Section *section
     }
     else if (time && node.select_node("ancestor::part[(preceding-sibling::part)]")) {
         m_meterUnit = time.child("beat-type").text().as_int();
+        this->UpdateMeasureDuration();
     }
 
     pugi::xpath_node measureRepeat = node.select_node("measure-style/measure-repeat");
@@ -2272,13 +2352,22 @@ void MusicXmlInput::ReadMusicXmlDirection(
 
     const pugi::xml_node typeNode = node.child("direction-type");
     const pugi::xpath_node voice = node.select_node("voice");
-    const short int offset = node.child("offset").text().as_int();
+    const int offset = node.child("offset").text().as_int();
     const pugi::xml_node staffNode = node.child("staff");
     const pugi::xml_node soundNode = node.child("sound");
 
     const double timeStamp = (double)(m_durTotal + offset) * (double)m_meterUnit / (double)(4 * m_ppq) + 1.0;
 
-    if (voice) m_prevLayer = SelectLayer(node, measure);
+    if (voice) {
+        // The voice of a direction only tells where it belongs. It must not select the layer of the notes that follow:
+        // a direction of voice 1 between the notes of voice 2 would otherwise move them into layer 1.
+        Layer *currentLayer = m_currentLayer;
+        const bool isLayerInitialized = m_isLayerInitialized;
+        m_isLayerInitialized = false;
+        m_prevLayer = this->SelectLayer(node, measure);
+        m_currentLayer = currentLayer;
+        m_isLayerInitialized = isLayerInitialized;
+    }
 
     // Bracket
     pugi::xml_node bracket = typeNode.child("bracket");
@@ -2865,9 +2954,12 @@ void MusicXmlInput::ReadMusicXmlHarmony(pugi::xml_node node, Measure *measure)
 
     int durOffset = 0;
 
-    std::string harmText = GetContentOfChild(node, "root/root-step");
+    // root-step@text, when present, replaces the step in the displayed text. An empty value hides the root,
+    // which is how the "none" kind (no chord) is expected to be encoded.
+    pugi::xml_node rootStep = node.child("root").child("root-step");
+    std::string harmText = rootStep.attribute("text") ? rootStep.attribute("text").as_string() : GetContent(rootStep);
     pugi::xpath_node alter = node.select_node("root/root-alter");
-    if (harmText.empty()) {
+    if (!rootStep) {
         pugi::xml_node numeral = node.select_node("numeral/numeral-root").node();
         harmText = numeral.attribute("text") ? numeral.attribute("text").as_string() : numeral.text().as_string();
         alter = node.select_node("numeral/numeral-alter");
@@ -2878,7 +2970,7 @@ void MusicXmlInput::ReadMusicXmlHarmony(pugi::xml_node node, Measure *measure)
         if (HasAttributeWithValue(kind, "use-symbols", "yes")) {
             harmText = harmText + ConvertKindToSymbol(GetContent(kind));
         }
-        else if (kind.attribute("text") && std::strcmp(kind.text().as_string(), "none")) {
+        else if (kind.attribute("text")) {
             harmText = harmText + kind.attribute("text").as_string();
         }
         else {
@@ -3038,11 +3130,18 @@ void MusicXmlInput::ReadMusicXmlNote(
     if (m_ppq < 0 && duration && !typeStr.empty()) {
         // if divisions are missing, try to calculate
         m_ppq = (double)duration * pow(2, ConvertTypeToDur(typeStr) - 2) / 4;
+        this->UpdateMeasureDuration();
     }
 
     if (rest) {
         const std::string stepStr = rest.child("display-step").text().as_string();
         const std::string octaveStr = rest.child("display-octave").text().as_string();
+        // A rest that fills the measure but whose type gives another duration is a measure rest: Sibelius, for
+        // example, writes the rest of a full 6/8 measure as <type>whole</type> without measure="yes"
+        const bool fillsMeasure
+            = (m_durTotal == 0) && (m_measureDuration > 0) && (std::abs(duration - m_measureDuration) < 0.001);
+        const double typeDuration
+            = m_ppq * 16.0 / std::pow(2.0, (int)ConvertTypeToDur(typeStr)) * (2.0 - std::pow(0.5, dots));
         if (HasAttributeWithValue(node, "print-object", "no")) {
             Space *space = new Space();
             element = space;
@@ -3068,7 +3167,8 @@ void MusicXmlInput::ReadMusicXmlNote(
             }
         }
         // we assume /note without /type or with duration of an entire bar to be mRest
-        else if (typeStr.empty() || rest.attribute("measure").as_bool()) {
+        else if (typeStr.empty() || rest.attribute("measure").as_bool()
+            || (fillsMeasure && (std::abs(typeDuration - duration) > 0.001))) {
             if (m_slash) {
                 MeterSig tmpMeterSig;
                 tmpMeterSig.SetCount({ m_meterCount, m_meterSign });
@@ -3142,10 +3242,14 @@ void MusicXmlInput::ReadMusicXmlNote(
                 note->AttStaffIdent::StrToXsdPositiveIntegerList(std::to_string(noteStaffNum + staffOffset)));
 
         // accidentals
-        for (pugi::xml_node accidental : node.children("accidental")) {
-            AddAccidental(accidental, note);
+        auto accidentals = node.children("accidental");
+        for (auto it = accidentals.end(); it != accidentals.begin();) {
+            --it;
+            AddAccidental(*it, note);
         }
-        for (pugi::xpath_node accidental : node.select_nodes("notations/accidental-mark")) {
+        auto accidental_marks = node.select_nodes("notations/accidental-mark");
+        accidental_marks.sort(true);
+        for (pugi::xpath_node accidental : accidental_marks) {
             AddAccidental(accidental.node(), note);
         }
 
@@ -3167,8 +3271,11 @@ void MusicXmlInput::ReadMusicXmlNote(
             const float alterVal = pitch.child("alter").text().as_float();
             const int octaveNum = pitch.child("octave").text().as_int();
             if (!stepStr.empty()) note->SetPname(ConvertStepToPitchName(stepStr));
-            if (m_octDis[staff->GetN()] != 0) {
-                note->SetOct(octaveNum - m_octDis[staff->GetN()]);
+            // The written octave follows the octave shift of the staff the note is drawn on. The sounding octave
+            // is also made explicit when the staff of the layer is shifted, since a cross-staff note is not
+            // affected by it.
+            if ((m_octDis[notationStaffN] != 0) || (m_octDis[staff->GetN()] != 0)) {
+                note->SetOct(octaveNum - m_octDis[notationStaffN]);
                 note->SetOctGes(octaveNum);
             }
             else {
@@ -3182,6 +3289,10 @@ void MusicXmlInput::ReadMusicXmlNote(
                 ListOfObjects accids = note->FindAllDescendantsByType(ACCID);
                 if (accids.empty()) {
                     std::vector<musicxml::Accidental> currentAccids;
+                    // A natural needs to be explicit when the key signature alters the pitch
+                    const auto keyIter = m_keyAlteredPitches.find(notationStaffN);
+                    const bool isAlteredByKey
+                        = (keyIter != m_keyAlteredPitches.end()) && keyIter->second.contains(note->GetPname());
 
                     // Use the alter value as key to the accidentals.
                     // In case this alter value is already associated with an accidental, use it here.
@@ -3196,8 +3307,9 @@ void MusicXmlInput::ReadMusicXmlNote(
 
                     try {
                         for (const auto &current : currentAccids) {
-                            // Avoid adding empty accidentals
-                            if ((current.m_accid == ACCIDENTAL_WRITTEN_NONE || current.m_accid == ACCIDENTAL_WRITTEN_n)
+                            // Avoid adding empty accidentals, and naturals that are not altered by the key signature
+                            if ((current.m_accid == ACCIDENTAL_WRITTEN_NONE
+                                    || (current.m_accid == ACCIDENTAL_WRITTEN_n && !isAlteredByKey))
                                 && current.m_glyphName.empty())
                                 continue;
 
@@ -3237,6 +3349,8 @@ void MusicXmlInput::ReadMusicXmlNote(
                     m_alterAccids[pitchAlter].clear();
                     for (Object *object : accids) {
                         Accid *accid = vrv_cast<Accid *>(object);
+                        // skip musica ficta
+                        if (accid->GetOnstaff() == BOOLEAN_false) continue;
                         data_ACCIDENTAL_GESTURAL ges = Att::AccidentalWrittenToGestural(accid->GetAccid());
                         if (Att::AccidentalGesturalToWritten(ges) != accid->GetAccid()) {
                             accid->SetAccidGes(ges);
@@ -3419,7 +3533,9 @@ void MusicXmlInput::ReadMusicXmlNote(
             if (!lyric.child("text")) continue;
             Verse *verse = new Verse();
             verse->SetColor(lyric.attribute("color").as_string());
-            // verse->SetPlace(verse->AttPlacementRelStaff::StrToStaffrelBasic(lyric.attribute("placement").as_string()));
+            if (lyric.attribute("placement")) {
+                verse->SetPlace(verse->AttPlacementRelStaff::StrToStaffrel(lyric.attribute("placement").as_string()));
+            }
             verse->SetLabel(lyric.attribute("name").as_string());
             verse->SetN(lyricNumber);
             std::string syllabic = "single";
@@ -4032,7 +4148,7 @@ void MusicXmlInput::ReadMusicXmlNote(
 
     // beam end
     bool beamEnd = node.select_node("beam[text()='end']");
-    if (beamEnd) {
+    if (beamEnd && !isChord) {
         int breakSec = (int)node.select_nodes("beam[text()='continue']").size();
         if (breakSec) {
             if (element->Is(NOTE)) {
@@ -4197,13 +4313,14 @@ void MusicXmlInput::ReadMusicXmlSound(pugi::xml_node node, Measure *measure, Sec
     if (abletonTuning) {
         const std::string tuningDef
             = std::regex_replace(abletonTuning.node().text().as_string(), std::regex("(^\\s+|\\s+$)"), "");
-        CustomTuning tuning(tuningDef, m_doc, true);
-        if (tuning.IsValid()) {
+        CustomTuning *tuning = new CustomTuning(tuningDef, m_doc, true);
+        if (tuning->IsValid()) {
             ScoreDef *scoreDef = GetOrCreateLastScoreDef(section);
             assert(scoreDef);
             scoreDef->SetCustomTuning(tuning);
         }
         else {
+            delete tuning;
             LogWarning("MusicXML import: Error parsing tuning definition");
         }
     }
@@ -4258,9 +4375,11 @@ void MusicXmlInput::ReadMusicXmlSound(pugi::xml_node node, Measure *measure, Sec
         m_fineInfo = musicxml::FineInfo(true);
     }
 
+    // A tempo within a direction is already handled by ReadMusicXmlDirection
+    const bool inDirection = IsElement(node.parent(), "direction");
     const float bpm = node.attribute("tempo").as_float();
-    if (bpm > 0) {
-        const short int offset = node.child("offset").text().as_int();
+    if (bpm > 0 && !inDirection) {
+        const int offset = node.child("offset").text().as_int();
         const double timeStamp = (double)(m_durTotal + offset) * (double)m_meterUnit / (double)(4 * m_ppq) + 1.0;
         Tempo *tempo = new Tempo();
         tempo->SetMidiBpm(bpm);
@@ -4291,51 +4410,53 @@ bool MusicXmlInput::ReadMusicXmlBeamsAndTuplets(const pugi::xml_node &node, Laye
         const int distance = static_cast<int>(std::distance(beamEndIterator, tupletEndIterator));
         if (distance > 0) {
             if (!isChord) ReadMusicXmlTupletStart(node, tupletStart.node(), layer);
-            this->ReadMusicXmlBeamStart(node, beamStart.node(), layer);
+            if (!isChord) this->ReadMusicXmlBeamStart(node, beamStart.node(), layer);
         }
         else {
-            this->ReadMusicXmlBeamStart(node, beamStart.node(), layer);
+            if (!isChord) this->ReadMusicXmlBeamStart(node, beamStart.node(), layer);
             if (!isChord) ReadMusicXmlTupletStart(node, tupletStart.node(), layer);
         }
     }
     // If note is a start of the beam only - check if there is a tuplet starting/ending in the span of
     // the whole duration of this beam
     else if (beamStart) {
-        // find whether there is a tuplet that starts during the span of the beam
-        pugi::xpath_node nextTupletStart
-            = node.select_node("./following-sibling::note[notations/tuplet[@type='start']]").node();
+        if (!isChord) {
+            // find whether there is a tuplet that starts during the span of the beam
+            pugi::xpath_node nextTupletStart
+                = node.select_node("./following-sibling::note[notations/tuplet[@type='start']]").node();
 
-        // find start and end of the beam
-        const auto beamStartIterator = std::find(currentMeasureNodes.begin(), currentMeasureNodes.end(), node);
-        const auto beamEndIterator = std::find(beamStartIterator, currentMeasureNodes.end(), beamEnd);
+            // find start and end of the beam
+            const auto beamStartIterator = std::find(currentMeasureNodes.begin(), currentMeasureNodes.end(), node);
+            const auto beamEndIterator = std::find(beamStartIterator, currentMeasureNodes.end(), beamEnd);
 
-        // find staff number for the corresponding elements - we do not want to match beam start on one staff with beam
-        // end on another
-        pugi::xpath_node nodeStaff = node.select_node("staff");
-        pugi::xpath_node endBeamStaff = beamEnd.select_node("staff");
+            // find staff number for the corresponding elements - we do not want to match beam start on one staff with
+            // beam end on another
+            pugi::xpath_node nodeStaff = node.select_node("staff");
+            pugi::xpath_node endBeamStaff = beamEnd.select_node("staff");
 
-        if (beamEndIterator == currentMeasureNodes.end()
-            || (nodeStaff && endBeamStaff
-                && (nodeStaff.node().text().as_int() != endBeamStaff.node().text().as_int()))) {
-            std::string measureName = (currentMeasure.node().attribute("id"))
-                ? currentMeasure.node().attribute("id").as_string()
-                : currentMeasure.node().attribute("number").as_string();
-            LogDebug("MusicXML import: Beam without end in measure %s treated as <beamSpan>", measureName.c_str());
-            return false;
-        }
-        // form vector of the beam nodes and find whether there are tuplets that start or end within the beam
-        std::vector<pugi::xml_node> beamNodes(beamStartIterator, beamEndIterator + 1);
-        bool isTupletStartInBeam
-            = (beamNodes.end() != std::find(beamNodes.begin(), beamNodes.end(), nextTupletStart.node()));
-        bool isTupletEndInBeam = (beamNodes.end() != std::find(beamNodes.begin(), beamNodes.end(), tupletEnd));
-        // in case if there is only start/end of the tuplet in the beam, then we need to use beamSpan instead
-        if ((tupletEnd != beamEnd) && (isTupletStartInBeam != isTupletEndInBeam)) {
-            // TODO: same call as in else-case is intentional. Proper beamSpan support will need to be implemented
-            // before this case can be handled correctly
-            this->ReadMusicXmlBeamStart(node, beamStart.node(), layer);
-        }
-        else {
-            this->ReadMusicXmlBeamStart(node, beamStart.node(), layer);
+            if (beamEndIterator == currentMeasureNodes.end()
+                || (nodeStaff && endBeamStaff
+                    && (nodeStaff.node().text().as_int() != endBeamStaff.node().text().as_int()))) {
+                std::string measureName = (currentMeasure.node().attribute("id"))
+                    ? currentMeasure.node().attribute("id").as_string()
+                    : currentMeasure.node().attribute("number").as_string();
+                LogDebug("MusicXML import: Beam without end in measure %s treated as <beamSpan>", measureName.c_str());
+                return false;
+            }
+            // form vector of the beam nodes and find whether there are tuplets that start or end within the beam
+            std::vector<pugi::xml_node> beamNodes(beamStartIterator, beamEndIterator + 1);
+            bool isTupletStartInBeam
+                = (beamNodes.end() != std::find(beamNodes.begin(), beamNodes.end(), nextTupletStart.node()));
+            bool isTupletEndInBeam = (beamNodes.end() != std::find(beamNodes.begin(), beamNodes.end(), tupletEnd));
+            // in case if there is only start/end of the tuplet in the beam, then we need to use beamSpan instead
+            if ((tupletEnd != beamEnd) && (isTupletStartInBeam != isTupletEndInBeam)) {
+                // TODO: same call as in else-case is intentional. Proper beamSpan support will need to be implemented
+                // before this case can be handled correctly
+                this->ReadMusicXmlBeamStart(node, beamStart.node(), layer);
+            }
+            else {
+                this->ReadMusicXmlBeamStart(node, beamStart.node(), layer);
+            }
         }
     }
     // no special logic needed if we have just tupletStart - just read it as is
@@ -4570,6 +4691,27 @@ KeySig *MusicXmlInput::ConvertKey(const pugi::xml_node &key)
     }
 
     return keySig;
+}
+
+std::set<data_PITCHNAME> MusicXmlInput::ConvertKeyAlteredPitches(const pugi::xml_node &key)
+{
+    std::set<data_PITCHNAME> alteredPitches;
+    if (key.child("fifths")) {
+        const int fifths = key.child("fifths").text().as_int();
+        const std::string order = (fifths > 0) ? "FCGDAEB" : "BEADGCF";
+        for (int i = 0; i < std::min(abs(fifths), 7); ++i) {
+            alteredPitches.insert(ConvertStepToPitchName(std::string(1, order.at(i))));
+        }
+    }
+    else {
+        for (pugi::xml_node keyStep : key.children("key-step")) {
+            const pugi::xml_node keyAlter = keyStep.next_sibling("key-alter");
+            if (keyAlter && (keyAlter.text().as_float() != 0.0)) {
+                alteredPitches.insert(ConvertStepToPitchName(keyStep.text().as_string()));
+            }
+        }
+    }
+    return alteredPitches;
 }
 
 ScoreDef *MusicXmlInput::GetOrCreateLastScoreDef(Section *section)

@@ -45,7 +45,7 @@
 #include "page.h"
 #include "pitchinterface.h"
 #include "runtimeclock.h"
-#include "score.h"
+#include "scoreorpartelement.h"
 #include "slur.h"
 #include "staff.h"
 #include "svgdevicecontext.h"
@@ -177,6 +177,7 @@ Toolkit::Toolkit(bool initFont)
     m_options = m_doc.GetOptions();
 
     m_editorToolkit = NULL;
+    m_fontLayoutInvalid = false;
 
 #ifndef NO_RUNTIME
     m_runtimeClock = NULL;
@@ -219,20 +220,55 @@ bool Toolkit::SetResourcePath(const std::string &path)
     Resources &resources = m_doc.GetResourcesForModification();
     resources.SetPath(path);
     bool success = resources.InitFonts();
-    if (m_options->m_fontAddCustom.IsSet()) {
-        success = success && resources.AddCustom(m_options->m_fontAddCustom.GetValue());
-    }
+    success = this->RegisterFontsFromOption(m_options->m_fontAddText, FontStore::Kind::Text, false) && success;
+    success = this->RegisterFontsFromOption(m_options->m_fontAddMusic, FontStore::Kind::Music, false) && success;
+    success = this->RegisterFontsFromOption(m_options->m_fontAddTextAs, FontStore::Kind::Text, true) && success;
+    success = this->RegisterFontsFromOption(m_options->m_fontAddMusicAs, FontStore::Kind::Music, true) && success;
     if (m_options->m_font.IsSet()) {
         success = success && this->SetFont(m_options->m_font.GetValue());
     }
     if (m_options->m_fontFallback.IsSet()) {
-        resources.SetFallbackFont(m_options->m_fontFallback.GetStrValue());
+        success = success && resources.SetFallbackFont(m_options->m_fontFallback.GetValue());
     }
-    if (m_options->m_fontLoadAll.IsSet()) {
-        success = success && resources.LoadAll();
+    if (m_options->m_fontText.IsSet()) {
+        success = success && resources.SetTextFont(m_options->m_fontText.GetValue());
     }
-    if (m_options->m_fontTextLiberation.IsSet()) {
-        resources.UseLiberationTextFont(m_options->m_fontTextLiberation.GetValue());
+    return success;
+}
+
+bool Toolkit::RegisterFontsFromOption(const OptionArray &option, FontStore::Kind kind, bool withAlias)
+{
+    bool success = true;
+    for (const std::string &value : option.GetValue()) {
+        std::string filename = value;
+        std::string alias;
+        if (withAlias) {
+            const size_t separator = value.find('=');
+            if ((separator == std::string::npos) || (separator == 0) || (separator + 1 == value.size())) {
+                LogError("Option '%s' expects ALIAS=FILE, received '%s'.", option.GetKey().c_str(), value.c_str());
+                success = false;
+                continue;
+            }
+            alias = value.substr(0, separator);
+            filename = value.substr(separator + 1);
+        }
+        std::string family;
+        if (kind == FontStore::Kind::Text) {
+            family = this->RegisterTextFontFile(filename, alias);
+        }
+        else {
+            const std::string metadata = Resources::FindSmuflMetadata(filename);
+            if (metadata.empty()) {
+                LogError("No SMuFL metadata was found for music font '%s'.", filename.c_str());
+                success = false;
+                continue;
+            }
+            family = this->RegisterMusicFontFile(filename, metadata, alias);
+        }
+        if (family.empty()) {
+            LogError("Font '%s' could not be registered.", filename.c_str());
+            success = false;
+        }
     }
     return success;
 }
@@ -240,8 +276,9 @@ bool Toolkit::SetResourcePath(const std::string &path)
 bool Toolkit::SetFont(const std::string &fontName)
 {
     Resources &resources = m_doc.GetResourcesForModification();
-    const bool ok = resources.SetCurrentFont(fontName, true);
-    if (!ok) LogWarning("Font '%s' could not be loaded", fontName.c_str());
+    const bool ok = resources.SetCurrentFont(fontName);
+    if (!ok) LogWarning("Font '%s' is not registered", fontName.c_str());
+    if (ok && (this->GetPageCount() > 0)) m_fontLayoutInvalid = true;
     return ok;
 }
 
@@ -576,6 +613,60 @@ bool Toolkit::LoadZipDataBase64(const std::string &data)
 {
     std::vector<unsigned char> bytes = Base64Decode(data);
     return this->LoadZipData(bytes);
+}
+
+std::string Toolkit::RegisterTextFont(const unsigned char *fontData, int fontLength, const std::string &alias)
+{
+    FontStore &fontStore = m_doc.GetResourcesForModification().GetFontStoreForModification();
+    const uint64_t generation = fontStore.GetGeneration();
+    return this->FontRegistered(fontStore.RegisterTextFont(fontData, fontLength, alias), generation);
+}
+
+std::string Toolkit::RegisterMusicFont(
+    const unsigned char *fontData, int fontLength, const std::string &smuflMetadataJson, const std::string &alias)
+{
+    FontStore &fontStore = m_doc.GetResourcesForModification().GetFontStoreForModification();
+    const uint64_t generation = fontStore.GetGeneration();
+    return this->FontRegistered(
+        fontStore.RegisterMusicFont(fontData, fontLength, smuflMetadataJson, alias), generation);
+}
+
+std::string Toolkit::RegisterTextFontBase64(const std::string &data, const std::string &alias)
+{
+    const std::vector<unsigned char> bytes = Base64Decode(data);
+    return this->RegisterTextFont(bytes.data(), (int)bytes.size(), alias);
+}
+
+std::string Toolkit::RegisterMusicFontBase64(
+    const std::string &data, const std::string &smuflMetadataJson, const std::string &alias)
+{
+    const std::vector<unsigned char> bytes = Base64Decode(data);
+    return this->RegisterMusicFont(bytes.data(), (int)bytes.size(), smuflMetadataJson, alias);
+}
+
+std::string Toolkit::RegisterTextFontFile(const std::string &filename, const std::string &alias)
+{
+    const std::vector<unsigned char> bytes = FontStore::ReadFile(filename);
+    return this->RegisterTextFont(bytes.data(), (int)bytes.size(), alias);
+}
+
+std::string Toolkit::RegisterMusicFontFile(
+    const std::string &filename, const std::string &smuflMetadataFilename, const std::string &alias)
+{
+    const std::vector<unsigned char> metadata = FontStore::ReadFile(smuflMetadataFilename);
+    const std::vector<unsigned char> bytes = FontStore::ReadFile(filename);
+    return this->RegisterMusicFont(
+        bytes.data(), (int)bytes.size(), std::string(metadata.begin(), metadata.end()), alias);
+}
+
+std::string Toolkit::FontRegistered(const std::string &family, uint64_t previousGeneration)
+{
+    // The layout has to be redone if the registration changed the fonts
+    const FontStore &fontStore = m_doc.GetResources().GetFontStore();
+    if (!family.empty() && (fontStore.GetGeneration() != previousGeneration) && (this->GetPageCount() > 0)) {
+        m_fontLayoutInvalid = true;
+    }
+    return family;
 }
 
 bool Toolkit::LoadZipDataBuffer(const unsigned char *data, int length)
@@ -944,7 +1035,8 @@ bool Toolkit::LoadData(const std::string &data, bool resetLogBuffer)
     m_doc.InitSelectionDoc(m_docSelection, true);
 
     // Convert pseudo-measures into distinct segments based on barLine elements
-    if (m_doc.IsMensuralMusicOnly() && (m_options->m_mensuralResponsiveView.GetValue() != MENSURAL_RESP_none)) {
+    if (m_doc.IsMensuralMusicOnly() && (m_options->m_mensuralResponsiveView.GetValue() != MENSURAL_RESP_none)
+        && input->GetLayoutInformation() != LAYOUT_DONE) {
         if (m_options->m_mensuralScoreUp.GetValue()) {
             m_doc.ScoringUpDoc();
         }
@@ -968,19 +1060,14 @@ bool Toolkit::LoadData(const std::string &data, bool resetLogBuffer)
     // When loading page-based MEI, the layout is marked as done
     // In this case, we do not cast-off the document (breaks is expected to be not set)
     if (input->GetLayoutInformation() == LAYOUT_DONE) {
-        if (breaks != BREAKS_auto) {
-            LogWarning("Requesting layout with specific breaks but the layout is already done");
-        }
         // We set it to 'none' for no cast-off process to be triggered
         breaks = BREAKS_none;
+        m_doc.MarkAsCastOff();
     }
-
-    // Always set breaks to 'none' with Facs rendering
-    if (m_doc.IsFacs()) breaks = BREAKS_none;
 
     // Always set breaks to 'none' or 'encoded' with Transcription rendering
     // rendering them differenty requires the MEI
-    if (m_doc.IsTranscription()) {
+    if (m_doc.IsFacTranscription()) {
         breaks = (m_doc.HasFacsimile()) ? BREAKS_encoded : BREAKS_none;
     }
 
@@ -1019,12 +1106,13 @@ bool Toolkit::LoadData(const std::string &data, bool resetLogBuffer)
         m_doc.ScoreDefSetCurrentDoc();
     }
 
-    if (m_doc.IsTranscription() && m_doc.HasFacsimile()) {
+    if (m_doc.IsFacTranscription() && m_doc.HasFacsimile()) {
         m_doc.SyncFromFacsimileDoc();
     }
 
     delete input;
     this->SetViewAndEditor();
+    m_fontLayoutInvalid = false;
 
     return true;
 }
@@ -1356,25 +1444,33 @@ bool Toolkit::SetOptions(const std::string &jsonOptions)
 
     this->SetLocale();
 
-    // Forcing font resource to be reset if the font is given in the options
-    if (json.has<jsonxx::Array>("fontAddCustom")) {
-        Resources &resources = m_doc.GetResourcesForModification();
-        resources.AddCustom(m_options->m_fontAddCustom.GetValue());
+    // Register the fonts and select them if given in the options
+    if (json.has<jsonxx::Array>("fontAddText")) {
+        this->RegisterFontsFromOption(m_options->m_fontAddText, FontStore::Kind::Text, false);
+    }
+    if (json.has<jsonxx::Array>("fontAddMusic")) {
+        this->RegisterFontsFromOption(m_options->m_fontAddMusic, FontStore::Kind::Music, false);
+    }
+    if (json.has<jsonxx::Array>("fontAddTextAs")) {
+        this->RegisterFontsFromOption(m_options->m_fontAddTextAs, FontStore::Kind::Text, true);
+    }
+    if (json.has<jsonxx::Array>("fontAddMusicAs")) {
+        this->RegisterFontsFromOption(m_options->m_fontAddMusicAs, FontStore::Kind::Music, true);
     }
     if (json.has<jsonxx::String>("font")) {
         this->SetFont(m_options->m_font.GetValue());
     }
     if (json.has<jsonxx::String>("fontFallback")) {
         Resources &resources = m_doc.GetResourcesForModification();
-        resources.SetFallbackFont(m_options->m_fontFallback.GetStrValue());
+        if (resources.SetFallbackFont(m_options->m_fontFallback.GetValue()) && (this->GetPageCount() > 0)) {
+            m_fontLayoutInvalid = true;
+        }
     }
-    if (json.has<jsonxx::Boolean>("fontLoadAll")) {
+    if (json.has<jsonxx::String>("fontText")) {
         Resources &resources = m_doc.GetResourcesForModification();
-        resources.LoadAll();
-    }
-    if (json.has<jsonxx::Boolean>("fontTextLiberation")) {
-        Resources &resources = m_doc.GetResourcesForModification();
-        resources.UseLiberationTextFont(m_options->m_fontTextLiberation.GetValue());
+        if (resources.SetTextFont(m_options->m_fontText.GetValue()) && (this->GetPageCount() > 0)) {
+            m_fontLayoutInvalid = true;
+        }
     }
 
     // If changing midi options, reset the MIDI doc
@@ -1727,7 +1823,7 @@ void Toolkit::RedoLayout(const std::string &jsonOptions)
 
     this->ResetLogBuffer();
 
-    if ((this->GetPageCount() == 0) || m_doc.IsTranscription() || m_doc.IsFacs()) {
+    if ((this->GetPageCount() == 0) || m_doc.IsFacTranscription()) {
         LogWarning("No data to re-layout");
         return;
     }
@@ -1769,6 +1865,7 @@ void Toolkit::RedoPagePitchPosLayout()
 
 bool Toolkit::RenderToDeviceContext(int pageNo, DeviceContext *deviceContext)
 {
+    this->EnsureFontLayout();
     if (pageNo > this->GetPageCount()) {
         LogWarning("Page %d does not exist", pageNo);
         return false;
@@ -1790,7 +1887,7 @@ bool Toolkit::RenderToDeviceContext(int pageNo, DeviceContext *deviceContext)
     if (adjustWidth || (breaks == BREAKS_none)) width = m_doc.GetAdjustedDrawingPageWidth();
     if (adjustHeight || (breaks == BREAKS_none)) height = m_doc.GetAdjustedDrawingPageHeight();
 
-    if (m_doc.IsTranscription()) {
+    if (m_doc.IsFacTranscription()) {
         width = m_doc.GetAdjustedDrawingPageWidth();
         height = m_doc.GetAdjustedDrawingPageHeight();
     }
@@ -1814,11 +1911,6 @@ bool Toolkit::RenderToDeviceContext(int pageNo, DeviceContext *deviceContext)
     deviceContext->SetHeight(height);
     deviceContext->SetViewBoxFactor(m_view.GetPPUFactor());
 
-    if (m_doc.IsFacs()) {
-        deviceContext->SetWidth(m_doc.GetFacsimile()->GetMaxX());
-        deviceContext->SetHeight(m_doc.GetFacsimile()->GetMaxY());
-    }
-
     // render the page
     m_view.DrawCurrentPage(deviceContext, false);
 
@@ -1836,6 +1928,7 @@ std::string Toolkit::RenderData(const std::string &data, const std::string &json
 std::string Toolkit::RenderToSVG(int pageNo, bool xmlDeclaration)
 {
     this->ResetLogBuffer();
+    this->EnsureFontLayout();
 
     // Create the SVG object, h & w come from the system
     // We will need to set the size of the page after having drawn it depending on the options
@@ -1851,10 +1944,6 @@ std::string Toolkit::RenderToSVG(int pageNo, bool xmlDeclaration)
 
     if (m_options->m_showHidden.GetValue()) {
         svg.SetShowHidden(true);
-    }
-
-    if (m_doc.IsFacs()) {
-        svg.SetFacsimile(true);
     }
 
     // set the option to use viewbox on svg root
@@ -1875,21 +1964,26 @@ std::string Toolkit::RenderToSVG(int pageNo, bool xmlDeclaration)
         svg.SetSvgViewBox(true);
     }
 
-    if (m_options->m_fontTextLiberation.GetValue()) {
-        svg.SetUseLiberation(true);
-    }
-
     svg.SetHtml5(m_options->m_svgHtml5.GetValue());
     svg.SetFormatRaw(m_options->m_svgFormatRaw.GetValue());
     svg.SetRemoveXlink(m_options->m_svgRemoveXlink.GetValue());
     svg.SetAdditionalAttributes(m_options->m_svgAdditionalAttribute.GetValue());
     svg.SetSmuflTextFont((option_SMUFLTEXTFONT)m_options->m_smuflTextFont.GetValue());
+    svg.SetTextEmbedFont(m_options->m_svgTextEmbedFont.GetValue());
+    svg.SetTextAsPaths(m_options->m_svgTextAsPaths.GetValue());
 
     // render the page
     this->RenderToDeviceContext(pageNo, &svg);
 
     std::string out_str = svg.GetStringSVG(xmlDeclaration);
     return out_str;
+}
+
+void Toolkit::EnsureFontLayout()
+{
+    if (!m_fontLayoutInvalid || (this->GetPageCount() == 0)) return;
+    this->RedoLayout();
+    m_fontLayoutInvalid = false;
 }
 
 bool Toolkit::RenderToSVGFile(const std::string &filename, int pageNo)
@@ -1983,6 +2077,19 @@ bool Toolkit::RenderToPAEFile(const std::string &filename)
     output << outputString;
 
     return true;
+}
+
+std::string Toolkit::RenderToMIDIJson()
+{
+    this->SetMidiDoc();
+    this->ResetLogBuffer();
+
+    smf::MidiFile midiFile;
+    std::string output;
+    assert(m_midiDoc);
+    m_midiDoc->ExportMIDI(&midiFile, &output);
+
+    return output;
 }
 
 std::string Toolkit::RenderToTimemap(const std::string &jsonOptions)
@@ -2109,6 +2216,19 @@ bool Toolkit::RenderToMIDIFile(const std::string &filename)
     assert(m_midiDoc);
     m_midiDoc->ExportMIDI(&outputfile);
     outputfile.write(filename);
+
+    return true;
+}
+
+bool Toolkit::RenderToMIDIJsonFile(const std::string &filename)
+{
+    std::string outputString = this->RenderToMIDIJson();
+
+    std::ofstream output(filename.c_str());
+    if (!output.is_open()) {
+        return false;
+    }
+    output << outputString;
 
     return true;
 }
@@ -2577,7 +2697,7 @@ std::string Toolkit::GetMIDIValuesForElement(const std::string &xmlId)
     if (element->Is(NOTE)) {
         if (!m_midiDoc->HasTimemap()) {
             // generate MIDI timemap before progressing
-            m_doc.CalculateTimemap();
+            m_midiDoc->CalculateTimemap();
         }
         if (!m_midiDoc->HasTimemap()) {
             LogWarning("Calculation of MIDI timemap failed, time value is invalid.");

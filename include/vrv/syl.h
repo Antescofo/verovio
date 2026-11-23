@@ -16,6 +16,7 @@
 
 namespace vrv {
 
+class FontInfo;
 class Note;
 class TextElement;
 
@@ -81,6 +82,9 @@ public:
      */
     int CalcHyphenLength(Doc *doc, int staffSize);
 
+    /** Return the effective font used for the syllable and its connector. */
+    FontInfo GetDrawingFont(Doc *doc, int staffSize) const;
+
     /**
      * Calculate the spacing needed depending on the @worpos and @con
      */
@@ -128,9 +132,6 @@ public:
     FunctorCode AcceptEnd(Functor &functor) override;
     FunctorCode AcceptEnd(ConstFunctor &functor) const override;
     ///@}
-
-    /** Create a default zone for a syl based on syllable. */
-    bool CreateDefaultZone(Doc *doc);
 
 private:
     //

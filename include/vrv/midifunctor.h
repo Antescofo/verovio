@@ -23,6 +23,7 @@ namespace vrv {
 class CustomTuning;
 class FeatureExtractor;
 class InstrDef;
+class MIDIJsonBuilder;
 class Timemap;
 
 //----------------------------------------------------------------------------
@@ -378,13 +379,14 @@ public:
     void SetCurrentTempo(double tempo) { m_currentTempo = tempo; }
     void SetDeferredNotes(const std::map<const Note *, double> &deferredNotes) { m_deferredNotes = deferredNotes; }
     void SetLayerN(int layerN) { m_layerN = layerN; }
+    void SetMIDIJsonBuilder(MIDIJsonBuilder *midiJson) { m_midiJson = midiJson; }
     void SetOctaves(const std::list<OctaveInfo> &octaves) { m_octaves = octaves; }
     void SetStaffN(int staffN) { m_staffN = staffN; }
     void SetTempoEventTicks(const std::set<int> &ticks) { m_tempoEventTicks = ticks; }
     void SetTrack(int track) { m_midiTrack = track; }
     void SetTransSemi(int transSemi) { m_transSemi = transSemi; }
     void SetInstrDef(const InstrDef *instrDef) { m_instrDef = instrDef; }
-    void SetCustomTuning(const CustomTuning *customTuning) { m_customTuning = customTuning; }
+    void SetCustomTuning(CustomTuning *customTuning) { m_customTuning = customTuning; }
     ///@}
 
     /*
@@ -424,6 +426,15 @@ private:
      * Change the octave shift at the begin/end of octaves
      */
     void HandleOctave(const LayerElement *layerElement);
+
+    /**
+     * @name Add events to the MIDI file and to the MIDI JSON (if requested)
+     */
+    ///@{
+    void AddNoteOn(const Note *note, int tick, int pitch, int velocity);
+    void AddNoteOff(int tick, int pitch);
+    void AddSustainPedal(int tick, bool on);
+    ///@}
 
     /**
      * Convenience helper
@@ -471,7 +482,9 @@ private:
     // Current instrument definition
     const InstrDef *m_instrDef;
     // Current custom tuning
-    const CustomTuning *m_customTuning;
+    CustomTuning *m_customTuning;
+    // The MIDI JSON collecting the same events (if requested)
+    MIDIJsonBuilder *m_midiJson;
 };
 
 //----------------------------------------------------------------------------

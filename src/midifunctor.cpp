@@ -22,6 +22,7 @@
 #include "gracegrp.h"
 #include "instrdef.h"
 #include "layer.h"
+#include "midijsonbuilder.h"
 #include "mrest.h"
 #include "multirest.h"
 #include "octave.h"
@@ -87,6 +88,7 @@ FunctorCode InitOnsetOffsetFunctor::VisitLayer(Layer *layer)
     m_meterParams.mensur = layer->GetCurrentMensur();
     m_meterParams.meterSig = layer->GetCurrentMeterSig();
     m_meterParams.proport = layer->GetCurrentProport();
+    std::tie(m_meterParams.num, m_meterParams.numbase) = layer->GetCurrentNumAndNumbase();
 
     return FUNCTOR_CONTINUE;
 }
@@ -588,6 +590,9 @@ FunctorCode InitMIDIFunctor::VisitMeasure(const Measure *measure)
 
 FunctorCode InitMIDIFunctor::VisitOctave(const Octave *octave)
 {
+    // An octave without start or end (e.g., an unresolved @endid) is not rendered and is ignored
+    if (!octave->HasStartAndEnd()) return FUNCTOR_CONTINUE;
+
     const Measure *measure = vrv_cast<const Measure *>(octave->GetFirstAncestor(MEASURE));
     assert(measure);
     std::vector<const Staff *> staffList = octave->GetTstampStaves(measure, octave);
@@ -630,6 +635,7 @@ GenerateMIDIFunctor::GenerateMIDIFunctor(smf::MidiFile *midiFile) : ConstFunctor
     m_controlEvents = false;
     m_instrDef = NULL;
     m_customTuning = NULL;
+    m_midiJson = NULL;
 }
 
 FunctorCode GenerateMIDIFunctor::VisitBeatRpt(const BeatRpt *beatRpt)
@@ -643,13 +649,18 @@ FunctorCode GenerateMIDIFunctor::VisitBeatRpt(const BeatRpt *beatRpt)
     // filter last beat and copy all notes
     smf::MidiEvent event;
     int eventCount = m_midiFile->getEventCount(m_midiTrack);
+    // The events of the MIDI JSON are in the same order
+    assert(!m_midiJson || (m_midiJson->GetEventCount(m_midiTrack) == eventCount));
     for (int i = 0; i < eventCount; ++i) {
         event = m_midiFile->getEvent(m_midiTrack, i);
         if (event.tick > startTime * tpq)
             break;
         else if (event.tick >= (startTime - beatLength) * tpq) {
             if (((event[0] & 0xf0) == 0x80) || ((event[0] & 0xf0) == 0x90)) {
-                m_midiFile->addEvent(m_midiTrack, event.tick + beatLength * tpq, event);
+                const int tick = event.tick + beatLength * tpq;
+                m_midiFile->addEvent(m_midiTrack, tick, event);
+                // The repeated notes are played for the beat repeat
+                if (m_midiJson) m_midiJson->CopyNoteEvent(m_midiTrack, i, tick, beatRpt->GetID());
             }
         }
     }
@@ -759,8 +770,7 @@ FunctorCode GenerateMIDIFunctor::VisitLayerEnd(const Layer *layer)
     // stop all previously held notes
     for (auto &held : m_heldNotes) {
         if (held.m_pitch > 0) {
-            m_midiFile->addNoteOff(
-                m_midiTrack, std::max(0.0, held.m_stopTime * m_midiFile->getTPQ() - 1), m_midiChannel, held.m_pitch);
+            this->AddNoteOff(std::max(0.0, held.m_stopTime * m_midiFile->getTPQ() - 1), held.m_pitch);
         }
     }
 
@@ -795,6 +805,7 @@ FunctorCode GenerateMIDIFunctor::VisitMeasure(const Measure *measure)
         // Check if there was already a tempo event added for the given tick
         if (m_tempoEventTicks.insert(tick).second) {
             m_midiFile->addTempo(0, tick, m_currentTempo);
+            if (m_midiJson) m_midiJson->AddTempo(0, tick, m_currentTempo);
         }
     }
 
@@ -830,7 +841,6 @@ FunctorCode GenerateMIDIFunctor::VisitNote(const Note *note)
     const int velocity = (note->HasVel()) ? note->GetVel() : MIDI_VELOCITY;
     if (!velocity) return FUNCTOR_SIBLINGS;
 
-    const int channel = m_midiChannel;
     const int tpq = m_midiFile->getTPQ();
     double startTime = m_totalTime + note->GetScoreTimeOnset().ToDouble();
 
@@ -846,8 +856,8 @@ FunctorCode GenerateMIDIFunctor::VisitNote(const Note *note)
         for (const auto &midiNote : m_expandedNotes.at(note)) {
             const double stopTime = startTime + midiNote.duration;
 
-            m_midiFile->addNoteOn(m_midiTrack, startTime * tpq, channel, midiNote.pitch, velocity);
-            m_midiFile->addNoteOff(m_midiTrack, std::max(0.0, stopTime * tpq - 1), channel, midiNote.pitch);
+            this->AddNoteOn(note, startTime * tpq, midiNote.pitch, velocity);
+            this->AddNoteOff(std::max(0.0, stopTime * tpq - 1), midiNote.pitch);
 
             startTime = stopTime;
         }
@@ -873,8 +883,7 @@ FunctorCode GenerateMIDIFunctor::VisitNote(const Note *note)
             // or if the new pitch is already sounding, on any course
             for (auto &held : m_heldNotes) {
                 if ((held.m_pitch > 0) && ((held.m_stopTime <= startTime) || (held.m_pitch == pitch))) {
-                    m_midiFile->addNoteOff(
-                        m_midiTrack, std::max(0.0, held.m_stopTime * tpq - 1), channel, held.m_pitch);
+                    this->AddNoteOff(std::max(0.0, held.m_stopTime * tpq - 1), held.m_pitch);
                     held.m_pitch = 0;
                     held.m_stopTime = 0;
                 }
@@ -889,14 +898,14 @@ FunctorCode GenerateMIDIFunctor::VisitNote(const Note *note)
                     note->GetScoreTimeOffset().ToDouble() + note->GetScoreTimeTiedDuration().ToDouble());
 
             // start this note
-            m_midiFile->addNoteOn(m_midiTrack, startTime * tpq, channel, pitch, velocity);
+            this->AddNoteOn(note, startTime * tpq, pitch, velocity);
         }
         else {
             const double stopTime
                 = m_totalTime + note->GetScoreTimeOffset().ToDouble() + note->GetScoreTimeTiedDuration().ToDouble();
 
-            m_midiFile->addNoteOn(m_midiTrack, startTime * tpq, channel, pitch, velocity);
-            m_midiFile->addNoteOff(m_midiTrack, std::max(0.0, stopTime * tpq - 1), channel, pitch);
+            this->AddNoteOn(note, startTime * tpq, pitch, velocity);
+            this->AddNoteOff(std::max(0.0, stopTime * tpq - 1), pitch);
         }
     }
 
@@ -909,6 +918,8 @@ FunctorCode GenerateMIDIFunctor::VisitNote(const Note *note)
 FunctorCode GenerateMIDIFunctor::VisitPedal(const Pedal *pedal)
 {
     if (!pedal->HasDir()) return FUNCTOR_CONTINUE;
+    // The start is needed to calculate the pedal time below; skip pedals without one (e.g., an unresolved @startid)
+    if (!pedal->GetStart()) return FUNCTOR_CONTINUE;
 
     // Check the functor flag - filters should always be there, but just in case we change how it is called
     if (!m_controlEvents || !this->GetFilters()) return FUNCTOR_CONTINUE;
@@ -929,11 +940,11 @@ FunctorCode GenerateMIDIFunctor::VisitPedal(const Pedal *pedal)
 
     // todo: check pedal @func to switch between sustain/soften/damper pedals?
     switch (pedal->GetDir()) {
-        case pedalLog_DIR_down: m_midiFile->addSustainPedalOn(m_midiTrack, (startTime * tpq), m_midiChannel); break;
-        case pedalLog_DIR_up: m_midiFile->addSustainPedalOff(m_midiTrack, (startTime * tpq), m_midiChannel); break;
+        case pedalLog_DIR_down: this->AddSustainPedal((startTime * tpq), true); break;
+        case pedalLog_DIR_up: this->AddSustainPedal((startTime * tpq), false); break;
         case pedalLog_DIR_bounce:
-            m_midiFile->addSustainPedalOff(m_midiTrack, (startTime * tpq), m_midiChannel);
-            m_midiFile->addSustainPedalOn(m_midiTrack, (startTime * tpq) + 0.1, m_midiChannel);
+            this->AddSustainPedal((startTime * tpq), false);
+            this->AddSustainPedal((startTime * tpq) + 0.1, true);
             break;
         default: return FUNCTOR_CONTINUE;
     }
@@ -963,10 +974,10 @@ FunctorCode GenerateMIDIFunctor::VisitScoreDef(const ScoreDef *scoreDef)
         referencePitchClass = Note::PnameToPclass(scoreDef->GetTunePname());
     }
     // set and remember custom tuning if available
-    if (scoreDef->GetCustomTuning().IsValid()) {
-        m_customTuning = &scoreDef->GetCustomTuning();
+    if (scoreDef->HasCustomTuning() && scoreDef->GetCustomTuning()->IsValid()) {
+        m_customTuning = scoreDef->GetCustomTuning();
         const int program = m_instrDef && m_instrDef->HasMidiInstrnum() ? m_instrDef->GetMidiInstrnum() : 0;
-        const Tunings::Tuning &tuneCustom = scoreDef->GetCustomTuning().GetTuning();
+        const Tunings::Tuning &tuneCustom = m_customTuning->GetTuning();
         std::vector<std::pair<int, double>> mapping;
         // sysex messages should not have the high bit (0x80) set, which means that the full 128 MIDI notes
         // cannot be retuned in the same sysex message. For now, we skip MIDI key 0.
@@ -975,6 +986,7 @@ FunctorCode GenerateMIDIFunctor::VisitScoreDef(const ScoreDef *scoreDef)
         }
         midiEvent.makeMts2_KeyTuningsByFrequency(mapping, program);
         m_midiFile->addEvent(m_midiTrack, midiEvent);
+        if (m_midiJson) m_midiJson->AddOther(m_midiTrack, midiEvent.tick);
     }
     // set temperament event if corresponding attribute present
     else if (scoreDef->HasTuneTemper()) {
@@ -986,6 +998,7 @@ FunctorCode GenerateMIDIFunctor::VisitScoreDef(const ScoreDef *scoreDef)
             default: break;
         }
         m_midiFile->addEvent(m_midiTrack, midiEvent);
+        if (m_midiJson) m_midiJson->AddOther(m_midiTrack, midiEvent.tick);
     }
     // set tuning
     if (scoreDef->HasTuneHz()) {
@@ -998,6 +1011,7 @@ FunctorCode GenerateMIDIFunctor::VisitScoreDef(const ScoreDef *scoreDef)
         }
         midiEvent.makeMts2_KeyTuningsByFrequency(tuneFrequencies);
         m_midiFile->addEvent(m_midiTrack, midiEvent);
+        if (m_midiJson) m_midiJson->AddOther(m_midiTrack, midiEvent.tick);
     }
     // set MIDI key signature
     if (scoreDef->HasKeySigInfo()) {
@@ -1012,10 +1026,17 @@ FunctorCode GenerateMIDIFunctor::VisitScoreDef(const ScoreDef *scoreDef)
         const MeterSig *meterSig = vrv_cast<const MeterSig *>(scoreDef->GetMeterSig());
         if (meterSig && meterSig->HasCount() && meterSig->HasUnit()) {
             m_midiFile->addTimeSignature(m_midiTrack, currentTick, meterSig->GetTotalCount(), meterSig->GetUnit());
+            if (m_midiJson) {
+                m_midiJson->AddTimeSignature(m_midiTrack, currentTick, meterSig->GetTotalCount(), meterSig->GetUnit());
+            }
         }
         else if (meterSig && meterSig->HasUnit()) {
             m_midiFile->addTimeSignature(
                 m_midiTrack, currentTick, meterSig->GetTotalCount(), meterSig->GetSymImplicitUnit());
+            if (m_midiJson) {
+                m_midiJson->AddTimeSignature(
+                    m_midiTrack, currentTick, meterSig->GetTotalCount(), meterSig->GetSymImplicitUnit());
+            }
         }
     }
 
@@ -1058,7 +1079,9 @@ FunctorCode GenerateMIDIFunctor::VisitSyl(const Syl *syl)
     const double startTime = m_totalTime + note->GetScoreTimeOnset().ToDouble();
     const std::string sylText = UTF32to8(syl->GetText());
 
-    m_midiFile->addLyric(m_midiTrack, startTime * m_midiFile->getTPQ(), sylText);
+    const int tick = startTime * m_midiFile->getTPQ();
+    m_midiFile->addLyric(m_midiTrack, tick, sylText);
+    if (m_midiJson) m_midiJson->AddMeta(m_midiTrack, tick, MIDIJsonBuilder::MetaType::Lyrics, sylText);
 
     return FUNCTOR_SIBLINGS;
 }
@@ -1116,37 +1139,64 @@ void GenerateMIDIFunctor::DeferMIDINote(const Note *refNote, double shift, bool 
 
 void GenerateMIDIFunctor::HandleOctave(const LayerElement *layerElement)
 {
+    if (!layerElement->GetAlignment()) return;
+
+    const auto isBefore = [](const LayerElement *element, const LayerElement *other) {
+        const Alignment &alignment = *element->GetAlignment();
+        const Alignment &otherAlignment = *other->GetAlignment();
+        if (alignment == otherAlignment) return element->IsGraceNote() && !other->IsGraceNote();
+        return alignment < otherAlignment;
+    };
+
     // Handle octave end
-    auto octaveIter = std::find_if(m_octaves.begin(), m_octaves.end(), [this, layerElement](const OctaveInfo &octave) {
-        if (octave.isActive && (octave.staffN == m_staffN) && (octave.layerN == m_layerN)) {
-            const Alignment *endAlignment = octave.octave->GetEnd()->GetAlignment();
-            const Alignment *alignment = layerElement->GetAlignment();
-            if (endAlignment && alignment) {
-                return *endAlignment < *alignment;
+    for (auto octaveIter = m_octaves.begin(); octaveIter != m_octaves.end();) {
+        if (octaveIter->isActive && (octaveIter->staffN == m_staffN) && (octaveIter->layerN == m_layerN)) {
+            const LayerElement *end = octaveIter->octave->GetEnd();
+            if (end->GetAlignment() && isBefore(end, layerElement)) {
+                m_octaveShift -= octaveIter->octaveShift;
+                octaveIter = m_octaves.erase(octaveIter);
+                continue;
             }
         }
-        return false;
-    });
-    if (octaveIter != m_octaves.end()) {
-        m_octaveShift -= octaveIter->octaveShift;
-        m_octaves.erase(octaveIter);
+        ++octaveIter;
     }
 
     // Handle octave begin
-    octaveIter = std::find_if(m_octaves.begin(), m_octaves.end(), [this, layerElement](const OctaveInfo &octave) {
+    for (OctaveInfo &octave : m_octaves) {
         if (!octave.isActive && (octave.staffN == m_staffN) && (octave.layerN == m_layerN)) {
-            const Alignment *startAlignment = octave.octave->GetStart()->GetAlignment();
-            const Alignment *alignment = layerElement->GetAlignment();
-            if (startAlignment && alignment) {
-                return *startAlignment <= *alignment;
+            const LayerElement *start = octave.octave->GetStart();
+            const LayerElement *end = octave.octave->GetEnd();
+            if (start->GetAlignment() && end->GetAlignment() && !isBefore(layerElement, start)
+                && !isBefore(end, layerElement)) {
+                m_octaveShift += octave.octaveShift;
+                octave.isActive = true;
             }
         }
-        return false;
-    });
-    if (octaveIter != m_octaves.end()) {
-        m_octaveShift += octaveIter->octaveShift;
-        octaveIter->isActive = true;
     }
+}
+
+void GenerateMIDIFunctor::AddNoteOn(const Note *note, int tick, int pitch, int velocity)
+{
+    m_midiFile->addNoteOn(m_midiTrack, tick, m_midiChannel, pitch, velocity);
+    if (m_midiJson) m_midiJson->AddNoteOn(m_midiTrack, tick, m_midiChannel, pitch, velocity, note->GetID());
+}
+
+void GenerateMIDIFunctor::AddNoteOff(int tick, int pitch)
+{
+    m_midiFile->addNoteOff(m_midiTrack, tick, m_midiChannel, pitch);
+    if (m_midiJson) m_midiJson->AddNoteOff(m_midiTrack, tick, m_midiChannel, pitch);
+}
+
+void GenerateMIDIFunctor::AddSustainPedal(int tick, bool on)
+{
+    if (on) {
+        m_midiFile->addSustainPedalOn(m_midiTrack, tick, m_midiChannel);
+    }
+    else {
+        m_midiFile->addSustainPedalOff(m_midiTrack, tick, m_midiChannel);
+    }
+    // The sustain pedal is controller 64
+    if (m_midiJson) m_midiJson->AddController(m_midiTrack, tick, m_midiChannel, 64, on ? 127 : 0);
 }
 
 int GenerateMIDIFunctor::GetMIDIPitch(const Note *note)
