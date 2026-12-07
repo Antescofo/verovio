@@ -11,7 +11,6 @@
 
 #include <cassert>
 #include <math.h>
-#include <memory>
 #include <ranges>
 
 //----------------------------------------------------------------------------
@@ -30,17 +29,13 @@
 #include "findfunctor.h"
 #include "functor.h"
 #include "glyph.h"
-#include "instrdef.h"
 #include "iomei.h"
-#include "keysig.h"
-#include "label.h"
 #include "layer.h"
 #include "mdiv.h"
 #include "measure.h"
 #include "mensur.h"
-#include "metersig.h"
+#include "midibuilder.h"
 #include "midifunctor.h"
-#include "midijsonbuilder.h"
 #include "miscfunctor.h"
 #include "mnum.h"
 #include "mrest.h"
@@ -77,11 +72,6 @@
 #include "verse.h"
 #include "vrv.h"
 #include "zone.h"
-
-//----------------------------------------------------------------------------
-
-#include "MidiEvent.h"
-#include "MidiFile.h"
 
 namespace vrv {
 
@@ -347,7 +337,7 @@ void Doc::GenerateMEIHeader()
     // date
     time_t t = time(0); // get time now
     struct tm *now = localtime(&t);
-    std::string dateStr = StringFormat("%d-%02d-%02d-%02d:%02d:%02d", now->tm_year + 1900, now->tm_mon + 1,
+    std::string dateStr = StringFormat("{}-{:02}-{:02}-{:02}:{:02}:{:02}", now->tm_year + 1900, now->tm_mon + 1,
         now->tm_mday, now->tm_hour, now->tm_min, now->tm_sec);
     date.append_attribute("isodate") = dateStr.c_str();
 
@@ -359,11 +349,11 @@ void Doc::GenerateMEIHeader()
     application.append_attribute("xml:id") = "verovio";
     application.append_attribute("version") = GetVersion().c_str();
     pugi::xml_node name = application.append_child("name");
-    name.text().set(StringFormat("Verovio (%s)", GetVersion().c_str()).c_str());
+    name.text().set(StringFormat("Verovio ({})", GetVersion()).c_str());
     // projectDesc
     pugi::xml_node projectDesc = encodingDesc.append_child("projectDesc");
     pugi::xml_node p1 = projectDesc.append_child("p");
-    p1.text().set(StringFormat("MEI encoded with Verovio").c_str());
+    p1.text().set("MEI encoded with Verovio");
 }
 
 void Doc::ConvertHeaderToMEIBasic()
@@ -447,215 +437,10 @@ void Doc::CalculateTimemap()
 
 void Doc::ExportMIDI(smf::MidiFile *midiFile, std::string *midiJson)
 {
-    midiFile->absoluteTicks();
-
-    // The MIDI JSON is built from the same events as the MIDI file
-    std::unique_ptr<MIDIJsonBuilder> midiJsonBuilder;
-    if (midiJson) midiJsonBuilder = std::make_unique<MIDIJsonBuilder>(midiFile->getTPQ());
-    MIDIJsonBuilder *builder = midiJsonBuilder.get();
-
-    if (!this->HasTimemap()) {
-        // generate MIDI timemap before progressing
-        this->CalculateTimemap();
-    }
-    if (!this->HasTimemap()) {
-        LogWarning("Calculation of the timemap failed, MIDI cannot be exported.");
-    }
-
-    double tempo = MIDI_TEMPO;
-    std::set<int> tempoEventTicks; // track the ticks of added tempo events
-
-    // set MIDI tempo
-    ScoreDef *scoreDef = this->GetFirstVisibleScoreOrPart()->GetScoreDef();
-    assert(scoreDef);
-    if (scoreDef->HasMidiBpm()) {
-        tempo = scoreDef->GetMidiBpm();
-        tempoEventTicks.insert(0);
-        midiFile->addTempo(0, 0, tempo);
-        if (builder) builder->AddTempo(0, 0, tempo);
-    }
-    else if (scoreDef->HasMm()) {
-        tempo = Tempo::CalcTempo(scoreDef);
-        tempoEventTicks.insert(0);
-        midiFile->addTempo(0, 0, tempo);
-        if (builder) builder->AddTempo(0, 0, tempo);
-    }
-
-    // set MIDI tuning
-    const auto midiTuningFile = m_options->m_midiTuningFile.GetStrValue();
-    if (!midiTuningFile.empty()) {
-        std::string tuningDef;
-        std::ifstream f(midiTuningFile.c_str());
-        if (f.good()) {
-            const std::string ext(".ascl");
-            if (midiTuningFile.size() >= ext.size()
-                && midiTuningFile.substr(midiTuningFile.size() - ext.size()) == ext) {
-                std::stringstream buffer;
-                buffer << f.rdbuf();
-                tuningDef = buffer.str();
-            }
-            else {
-                LogError("Tuning file '%s' is not recognized", midiTuningFile.c_str());
-            }
-        }
-        else {
-            tuningDef = midiTuningFile;
-        }
-        if (!tuningDef.empty()) {
-            CustomTuning *tuning = new CustomTuning(tuningDef, this, false);
-            if (tuning->IsValid()) {
-                scoreDef->SetCustomTuning(tuning);
-            }
-            else {
-                delete tuning;
-                LogWarning("Error parsing tuning %s", f.good() ? "file" : "definition");
-            }
-        }
-    }
-
-    // Capture information for MIDI generation, i.e. from control elements
-    InitMIDIFunctor initMIDI;
-    initMIDI.SetCurrentTempo(tempo);
-    this->Process(initMIDI);
-
-    // We need to populate processing lists for processing the document by Layer (by Verse will not be used)
-    InitProcessingListsFunctor initProcessingLists;
-
-    // We first fill a tree of int with [staff/layer] and [staff/layer/verse] numbers (@n) to be processed
-    this->Process(initProcessingLists);
-    const IntTree &layerTree = initProcessingLists.GetLayerTree();
-
-    // The tree is used to process each staff/layer/verse separately
-    // For this, we use a array of AttNIntegerComparison that looks for each object if it is of the type
-    // and with @n specified
-
-    // Process notes and chords, rests, spaces layer by layer
-    // track 0 (included by default) is reserved for meta messages common to all tracks
-    int midiChannel = 0;
-    int midiTrack = 1;
-    Filters filters;
-    for (auto &staves : layerTree.child) {
-        int transSemi = 0;
-        InstrDef *instrDef = NULL;
-        if (StaffDef *staffDef = scoreDef->GetStaffDef(staves.first)) {
-            // get the transposition (semi-tone) value for the staff
-            if (staffDef->HasTransSemi()) transSemi = staffDef->GetTransSemi();
-            midiTrack = staffDef->GetN();
-            if (midiFile->getTrackCount() < (midiTrack + 1)) {
-                midiFile->addTracks(midiTrack + 1 - midiFile->getTrackCount());
-            }
-            // set MIDI channel and instrument
-            instrDef = vrv_cast<InstrDef *>(staffDef->FindDescendantByType(INSTRDEF, 1));
-            if (!instrDef) {
-                StaffGrp *staffGrp = vrv_cast<StaffGrp *>(staffDef->GetFirstAncestor(STAFFGRP));
-                assert(staffGrp);
-                instrDef = vrv_cast<InstrDef *>(staffGrp->FindDescendantByType(INSTRDEF, 1));
-            }
-            if (instrDef) {
-                if (instrDef->HasMidiChannel()) midiChannel = instrDef->GetMidiChannel();
-                if (instrDef->HasMidiTrack()) {
-                    midiTrack = instrDef->GetMidiTrack();
-                    if (midiFile->getTrackCount() < (midiTrack + 1)) {
-                        midiFile->addTracks(midiTrack + 1 - midiFile->getTrackCount());
-                    }
-                    if (midiTrack > 255) {
-                        LogWarning("A high MIDI track number was assigned to staff %d", staffDef->GetN());
-                    }
-                }
-                if (instrDef->HasMidiInstrnum()) {
-                    midiFile->addPatchChange(midiTrack, 0, midiChannel, instrDef->GetMidiInstrnum());
-                    if (builder) builder->AddProgramChange(midiTrack, 0, midiChannel, instrDef->GetMidiInstrnum());
-                }
-            }
-            // set MIDI track name
-            Label *label = vrv_cast<Label *>(staffDef->FindDescendantByType(LABEL, 1));
-            if (!label) {
-                StaffGrp *staffGrp = vrv_cast<StaffGrp *>(staffDef->GetFirstAncestor(STAFFGRP));
-                assert(staffGrp);
-                label = vrv_cast<Label *>(staffGrp->FindDescendantByType(LABEL, 1));
-            }
-            if (label) {
-                std::string trackName = UTF32to8(label->GetText()).c_str();
-                if (!trackName.empty()) {
-                    midiFile->addTrackName(midiTrack, 0, trackName);
-                    if (builder) builder->AddMeta(midiTrack, 0, MIDIJsonBuilder::MetaType::TrackName, trackName);
-                }
-            }
-            // set MIDI key signature
-            KeySig *keySig = vrv_cast<KeySig *>(staffDef->FindDescendantByType(KEYSIG));
-            if (!keySig && (scoreDef->HasKeySigInfo())) {
-                keySig = vrv_cast<KeySig *>(scoreDef->GetKeySig());
-            }
-            if (keySig && keySig->HasSig()) {
-                midiFile->addKeySignature(midiTrack, 0, keySig->GetFifthsInt(), (keySig->GetMode() == MODE_minor));
-                if (builder) {
-                    builder->AddKeySignature(midiTrack, 0, keySig->GetFifthsInt(), (keySig->GetMode() == MODE_minor));
-                }
-            }
-            // set MIDI time signature
-            MeterSig *meterSig = vrv_cast<MeterSig *>(staffDef->FindDescendantByType(METERSIG));
-            if (!meterSig && (scoreDef->HasMeterSigInfo())) {
-                meterSig = vrv_cast<MeterSig *>(scoreDef->GetMeterSig());
-            }
-            if (meterSig && meterSig->HasCount() && meterSig->HasUnit()) {
-                midiFile->addTimeSignature(midiTrack, 0, meterSig->GetTotalCount(), meterSig->GetUnit());
-                if (builder) builder->AddTimeSignature(midiTrack, 0, meterSig->GetTotalCount(), meterSig->GetUnit());
-            }
-            else if (meterSig && meterSig->HasSym()) {
-                midiFile->addTimeSignature(midiTrack, 0, meterSig->GetTotalCount(), meterSig->GetSymImplicitUnit());
-                if (builder) {
-                    builder->AddTimeSignature(midiTrack, 0, meterSig->GetTotalCount(), meterSig->GetSymImplicitUnit());
-                }
-            }
-        }
-
-        // Set initial scoreDef values for tuning
-        GenerateMIDIFunctor generateScoreDefMIDI(midiFile);
-        generateScoreDefMIDI.SetChannel(midiChannel);
-        generateScoreDefMIDI.SetTrack(midiTrack);
-        generateScoreDefMIDI.SetInstrDef(instrDef);
-        generateScoreDefMIDI.SetMIDIJsonBuilder(builder);
-
-        scoreDef->Process(generateScoreDefMIDI);
-
-        bool controlEvents = true;
-
-        for (auto &layers : staves.second.child) {
-            filters.Clear();
-            // Create ad comparison object for each type / @n
-            AttNIntegerComparison matchStaff(STAFF, staves.first);
-            AttNIntegerComparison matchLayer(LAYER, layers.first);
-            filters.Add(&matchStaff);
-            filters.Add(&matchLayer);
-
-            GenerateMIDIFunctor generateMIDI(midiFile);
-            generateMIDI.SetFilters(&filters);
-
-            generateMIDI.SetChannel(midiChannel);
-            generateMIDI.SetTrack(midiTrack);
-            generateMIDI.SetStaffN(staves.first);
-            generateMIDI.SetLayerN(layers.first);
-            generateMIDI.SetTempoEventTicks(tempoEventTicks);
-            generateMIDI.SetTransSemi(transSemi);
-            generateMIDI.SetCurrentTempo(tempo);
-            generateMIDI.SetOctaves(initMIDI.GetOctaves());
-            generateMIDI.SetNoCue(this->GetOptions()->m_midiNoCue.GetValue());
-            generateMIDI.SetControlEvents(controlEvents);
-            generateMIDI.SetInstrDef(instrDef);
-            generateMIDI.SetCustomTuning(scoreDef->GetCustomTuning());
-            generateMIDI.SetMIDIJsonBuilder(builder);
-
-            // LogDebug("Exporting track %d ----------------", midiTrack);
-            this->Process(generateMIDI);
-
-            tempoEventTicks = generateMIDI.GetTempoEventTicks();
-            // Process them only once per staff
-            controlEvents = false;
-        }
-    }
-    midiFile->sortTracksNoteOffsBeforeOns();
-
-    if (builder) builder->Finalize(midiFile->getTrackCount(), *midiJson);
+    assert(midiFile);
+    MIDIBuilder builder(midiJson ? MIDIBuilder::Format::Json : MIDIBuilder::Format::Midi, *midiFile);
+    builder.Build(*this);
+    if (midiJson) *midiJson = builder.ToJson();
 }
 
 bool Doc::ExportTimemap(std::string &output, bool includeRests, bool includeMeasures, bool useFractions)
@@ -761,9 +546,8 @@ void Doc::PrepareData()
     for (const auto &pair : interfaceOwnerPairs) {
         if (pair.first->HasStartid() && pair.first->HasEndid()) {
             LogWarning(
-                "Time spanning element '%s' with @xml:id '%s', @startid '%s', and @endid '%s' could not be matched.",
-                pair.second->GetClassName().c_str(), pair.second->GetID().c_str(), pair.first->GetStartid().c_str(),
-                pair.first->GetEndid().c_str());
+                "Time spanning element '{}' with @xml:id '{}', @startid '{}', and @endid '{}' could not be matched.",
+                pair.second->GetClassName(), pair.second->GetID(), pair.first->GetStartid(), pair.first->GetEndid());
         }
     }
 
@@ -787,7 +571,7 @@ void Doc::PrepareData()
 
     // If some are still there, then it is probably an issue in the encoding
     if (!prepareTimestamps.GetInterfaceIDPairs().empty()) {
-        LogWarning("%d time spanning element(s) with timestamps could not be matched.",
+        LogWarning("{} time spanning element(s) with timestamps could not be matched.",
             prepareTimestamps.GetInterfaceIDPairs().size());
     }
 
@@ -806,13 +590,13 @@ void Doc::PrepareData()
 
     // If some are still there, then it is probably an issue in the encoding
     if (!prepareLinking.GetNextIDPairs().empty()) {
-        LogWarning("%d element(s) with a @next could not match the target", prepareLinking.GetNextIDPairs().size());
+        LogWarning("{} element(s) with a @next could not match the target", prepareLinking.GetNextIDPairs().size());
     }
     if (!prepareLinking.GetSameasIDPairs().empty()) {
-        LogWarning("%d element(s) with a @sameas could not match the target", prepareLinking.GetSameasIDPairs().size());
+        LogWarning("{} element(s) with a @sameas could not match the target", prepareLinking.GetSameasIDPairs().size());
     }
     if (!prepareLinking.GetStemSameasIDPairs().empty()) {
-        LogWarning("%d element(s) with a @stem.sameas could not match the target",
+        LogWarning("{} element(s) with a @stem.sameas could not match the target",
             prepareLinking.GetStemSameasIDPairs().size());
     }
 
@@ -830,8 +614,8 @@ void Doc::PrepareData()
 
     // If some are still there, then it is probably an issue in the encoding
     for (const auto &pair : preparePlist.GetInterfaceIDPairs()) {
-        LogWarning("Element '%s' with @xml:id '%s' and a @plist could not match the target '%s'.",
-            pair.first->GetClassName().c_str(), pair.first->GetID().c_str(), pair.second.c_str());
+        LogWarning("Element '{}' with @xml:id '{}' and a @plist could not match the target '{}'.",
+            pair.first->GetClassName(), pair.first->GetID(), pair.second);
     }
 
     /************ Resolve cross staff ************/
@@ -945,8 +729,8 @@ void Doc::PrepareData()
 
     // Something must be wrong in the encoding because a TimeSpanningInterface was left open
     for (const auto &obj : prepareStaffCurrentTimeSpanning.GetTimeSpanningElements()) {
-        LogWarning("Time spanning element '%s' with @xml:id '%s' could not be set as running.",
-            obj->GetClassName().c_str(), obj->GetID().c_str());
+        LogWarning("Time spanning element '{}' with @xml:id '{}' could not be set as running.", obj->GetClassName(),
+            obj->GetID());
     }
 
     /************ Resolve mRpt ************/
@@ -1206,7 +990,7 @@ void Doc::UnCastOffDoc(bool resetCache)
 
     pages->AddChild(unCastOffPage);
 
-    // LogDebug("ContinuousLayout: %d pages", this->GetChildCount());
+    // LogDebug("ContinuousLayout: {} pages", this->GetChildCount());
 
     // We need to reset the drawing page to NULL
     // because idx will still be 0 but contentPage is dead!
@@ -1308,7 +1092,7 @@ void Doc::InitSelectionDoc(DocSelection &selection, bool resetCache)
         return;
     }
     else if (pages->GetChildCount() == 2) {
-        LogWarning("Selection end '%s' could not be found", m_selectionEnd.c_str());
+        LogWarning("Selection end '{}' could not be found", m_selectionEnd);
         // Add an empty page to make it work
         pages->AddChild(new Page());
     }
@@ -1572,7 +1356,7 @@ void Doc::ConvertMarkupDoc(bool permanent)
                 // After having processed one layer, we check if we have open ties - if yes, we
                 // must reset them and they will be ignored.
                 for (Note *note : convertMarkupAnalytical.GetCurrentNotes()) {
-                    LogWarning("Unable to match @tie of note '%s', skipping it", note->GetID().c_str());
+                    LogWarning("Unable to match @tie of note '{}', skipping it", note->GetID());
                 }
             }
         }
@@ -1648,8 +1432,8 @@ void Doc::TransposeDoc()
     if (m_options->m_transpose.IsSet()) {
         // Transpose the entire document
         if (m_options->m_transposeMdiv.IsSet()) {
-            LogWarning("\"%s\" is ignored when \"%s\" is set as well. Please use only one of the two options.",
-                m_options->m_transposeMdiv.GetKey().c_str(), m_options->m_transpose.GetKey().c_str());
+            LogWarning("\"{}\" is ignored when \"{}\" is set as well. Please use only one of the two options.",
+                m_options->m_transposeMdiv.GetKey(), m_options->m_transpose.GetKey());
         }
         TransposeFunctor transpose(this, &transposer);
         transpose.SetVisibleOnly(selectedOnly);
@@ -1716,7 +1500,7 @@ void Doc::ExpandExpansions()
     if (expandSelected) {
         startExpansion = dynamic_cast<Expansion *>(this->FindDescendantByID(expansionId));
         if (startExpansion == NULL) {
-            LogWarning("Expansion ID '%s' not found. Nothing expanded.", expansionId.c_str());
+            LogWarning("Expansion ID '{}' not found. Nothing expanded.", expansionId);
             return;
         }
     }
@@ -1927,7 +1711,7 @@ const Glyph *Doc::GetMusicGlyph(char32_t code, const std::string &fontName) cons
 {
     const Resources &resources = this->GetResources();
     const Glyph *glyph = fontName.empty() ? resources.GetGlyph(code) : resources.GetGlyph(code, fontName);
-    if (!glyph) LogWarning("Music glyph U+%04X is missing in the music fonts.", code);
+    if (!glyph) LogWarning("Music glyph U+{:04X} is missing in the music fonts.", static_cast<uint32_t>(code));
     return glyph;
 }
 

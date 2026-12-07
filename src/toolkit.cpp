@@ -32,11 +32,13 @@
 #include "iohumdrum.h"
 #include "iomei.h"
 #include "iomusxml.h"
+#include "iomusxmloutput.h"
 #include "iopae.h"
 #include "iovolpiano.h"
 #include "keysig.h"
 #include "layer.h"
 #include "measure.h"
+#include "midibuilder.h"
 #include "nc.h"
 #include "neume.h"
 #include "note.h"
@@ -55,7 +57,6 @@
 
 //----------------------------------------------------------------------------
 
-#include "MidiFile.h"
 #include "crc.h"
 #include "jsonxx.h"
 
@@ -245,7 +246,7 @@ bool Toolkit::RegisterFontsFromOption(const OptionArray &option, FontStore::Kind
         if (withAlias) {
             const size_t separator = value.find('=');
             if ((separator == std::string::npos) || (separator == 0) || (separator + 1 == value.size())) {
-                LogError("Option '%s' expects ALIAS=FILE, received '%s'.", option.GetKey().c_str(), value.c_str());
+                LogError("Option '{}' expects ALIAS=FILE, received '{}'.", option.GetKey(), value);
                 success = false;
                 continue;
             }
@@ -259,14 +260,14 @@ bool Toolkit::RegisterFontsFromOption(const OptionArray &option, FontStore::Kind
         else {
             const std::string metadata = Resources::FindSmuflMetadata(filename);
             if (metadata.empty()) {
-                LogError("No SMuFL metadata was found for music font '%s'.", filename.c_str());
+                LogError("No SMuFL metadata was found for music font '{}'.", filename);
                 success = false;
                 continue;
             }
             family = this->RegisterMusicFontFile(filename, metadata, alias);
         }
         if (family.empty()) {
-            LogError("Font '%s' could not be registered.", filename.c_str());
+            LogError("Font '{}' could not be registered.", filename);
             success = false;
         }
     }
@@ -277,7 +278,7 @@ bool Toolkit::SetFont(const std::string &fontName)
 {
     Resources &resources = m_doc.GetResourcesForModification();
     const bool ok = resources.SetCurrentFont(fontName);
-    if (!ok) LogWarning("Font '%s' is not registered", fontName.c_str());
+    if (!ok) LogWarning("Font '{}' is not registered", fontName);
     if (ok && (this->GetPageCount() > 0)) m_fontLayoutInvalid = true;
     return ok;
 }
@@ -585,7 +586,7 @@ bool Toolkit::LoadZipData(const std::vector<unsigned char> &bytes)
 
     const std::string metaInf = "META-INF/container.xml";
     if (!zipFileReader.HasFile(metaInf)) {
-        LogError("No '%s' file to load found in the archive", metaInf.c_str());
+        LogError("No '{}' file to load found in the archive", metaInf);
         return false;
     }
     std::string containerXml = zipFileReader.ReadTextFile("META-INF/container.xml");
@@ -596,7 +597,7 @@ bool Toolkit::LoadZipData(const std::vector<unsigned char> &bytes)
     std::string filename = rootfile.attribute("full-path").value();
 
     if (!filename.empty()) {
-        LogInfo("Loading file '%s' in the archive", filename.c_str());
+        LogInfo("Loading file '{}' in the archive", filename);
         return this->LoadData(zipFileReader.ReadTextFile(filename), false);
     }
     else {
@@ -919,7 +920,7 @@ bool Toolkit::LoadData(const std::string &data, bool resetLogBuffer)
         bool status = converter.convertString(conversion, data);
         this->LogRedirectStop();
         if (!status) {
-            LogWarning("Problem converting MuseData to Humdrum (see warning above this line for possible reasons");
+            LogWarning("Problem converting MuseData to Humdrum (see warning above this line for possible reasons)");
         }
 
         if (!status) {
@@ -954,7 +955,7 @@ bool Toolkit::LoadData(const std::string &data, bool resetLogBuffer)
         bool status = converter.convert(conversion, data);
         this->LogRedirectStop();
         if (!status) {
-            LogWarning("Problem converting EsAC to Humdrum (see warning above this line for possible reasons");
+            LogWarning("Problem converting EsAC to Humdrum (see warning above this line for possible reasons)");
         }
 
         if (!status) {
@@ -1247,7 +1248,7 @@ bool Toolkit::SaveFile(const std::string &filename, const std::string &jsonOptio
     outfile.open(filename.c_str());
 
     if (!outfile.is_open()) {
-        LogError("Unable to write MEI to %s", filename.c_str());
+        LogError("Unable to write MEI to {}", filename);
         return false;
     }
 
@@ -1397,7 +1398,7 @@ bool Toolkit::SetOptions(const std::string &jsonOptions)
                 }
             }
             else {
-                LogError("Unsupported option '%s'", iter->first.c_str());
+                LogError("Unsupported option '{}'", iter->first);
             }
             continue;
         }
@@ -1409,22 +1410,22 @@ bool Toolkit::SetOptions(const std::string &jsonOptions)
 
         if (json.has<jsonxx::Number>(iter->first)) {
             opt->SetValueDbl(json.get<jsonxx::Number>(iter->first));
-            // LogInfo("Double: %f", json.get<jsonxx::Number>(iter->first));
+            // LogInfo("Double: {}", json.get<jsonxx::Number>(iter->first));
         }
         else if (json.has<jsonxx::Boolean>(iter->first)) {
             opt->SetValueBool(json.get<jsonxx::Boolean>(iter->first));
-            // LogInfo("Bool: %d", json.get<jsonxx::Boolean>(iter->first));
+            // LogInfo("Bool: {}", json.get<jsonxx::Boolean>(iter->first));
         }
         else if (json.has<jsonxx::String>(iter->first)) {
             opt->SetValue(json.get<jsonxx::String>(iter->first));
-            // LogInfo("String: %s", json.get<jsonxx::String>(iter->first).c_str());
+            // LogInfo("String: {}", json.get<jsonxx::String>(iter->first));
         }
         else if (json.has<jsonxx::Array>(iter->first)) {
             jsonxx::Array values = json.get<jsonxx::Array>(iter->first);
             std::vector<std::string> strValues;
             for (int i = 0; i < (int)values.size(); ++i) {
                 if (values.has<jsonxx::String>(i)) strValues.push_back(values.get<jsonxx::String>(i));
-                // LogDebug("String: %s", values.get<jsonxx::String>(i).c_str());
+                // LogDebug("String: {}", values.get<jsonxx::String>(i));
             }
             opt->SetValueArray(strValues);
         }
@@ -1436,7 +1437,7 @@ bool Toolkit::SetOptions(const std::string &jsonOptions)
             }
         }
         else {
-            LogError("Unsupported type for option '%s'", iter->first.c_str());
+            LogError("Unsupported type for option '{}'", iter->first);
         }
     }
 
@@ -1681,7 +1682,7 @@ std::string Toolkit::GetElementAttr(const std::string &xmlId)
     }
     // If not found at all
     if (!element) {
-        LogWarning("Element '%s' not found", xmlId.c_str());
+        LogWarning("Element '{}' not found", xmlId);
         return o.json();
     }
 
@@ -1692,7 +1693,7 @@ std::string Toolkit::GetElementAttr(const std::string &xmlId)
     // Fill the JSON object
     for (const auto &attribute : attributes) {
         o << attribute.first << attribute.second;
-        // LogInfo("Element %s - %s", attribute.first.c_str(), attribute.second.c_str());
+        // LogInfo("Element {} - {}", attribute.first, attribute.second);
     }
     return o.json();
 }
@@ -1785,7 +1786,7 @@ void Toolkit::LogRedirectStart()
     if (!m_cerrCaptured.str().empty()) {
         vrv::LogWarning("In Toolkit::LogRedirectStart: Log capture buffer not empty, sending current contents to "
                         "LogWarning and resetting.");
-        vrv::LogWarning(m_cerrCaptured.str().c_str());
+        vrv::LogWarning("{}", m_cerrCaptured.str());
         m_cerrCaptured.str("");
     }
     m_cerrOriginalBuf = std::cerr.rdbuf();
@@ -1795,7 +1796,7 @@ void Toolkit::LogRedirectStart()
 void Toolkit::LogRedirectStop()
 {
     if (!m_cerrCaptured.str().empty()) {
-        vrv::LogWarning(m_cerrCaptured.str().c_str());
+        vrv::LogWarning("{}", m_cerrCaptured.str());
         m_cerrCaptured.str("");
     }
 
@@ -1867,7 +1868,7 @@ bool Toolkit::RenderToDeviceContext(int pageNo, DeviceContext *deviceContext)
 {
     this->EnsureFontLayout();
     if (pageNo > this->GetPageCount()) {
-        LogWarning("Page %d does not exist", pageNo);
+        LogWarning("Page {} does not exist", pageNo);
         return false;
     }
 
@@ -2035,16 +2036,42 @@ std::string Toolkit::RenderToMIDI()
     this->SetMidiDoc();
     this->ResetLogBuffer();
 
-    smf::MidiFile outputfile;
+    MIDIBuilder builder(MIDIBuilder::Format::Midi);
     assert(m_midiDoc);
-    m_midiDoc->ExportMIDI(&outputfile);
+    builder.Build(*m_midiDoc);
 
     std::stringstream stream;
-    outputfile.write(stream);
+    builder.Write(stream);
     std::string outputstr = Base64Encode(
         reinterpret_cast<const unsigned char *>(stream.str().c_str()), (unsigned int)stream.str().length());
 
     return outputstr;
+}
+
+std::string Toolkit::ExportToMusicXML()
+{
+    if (this->GetPageCount() == 0) {
+        LogWarning("No data loaded");
+        return "";
+    }
+    if (m_doc.HasSelection()) {
+        LogError("MusicXML output requires the full score");
+        return "";
+    }
+
+    MusicXmlOutput output(&m_doc);
+    return output.Export();
+}
+
+bool Toolkit::ExportToMusicXMLFile(const std::string &filename)
+{
+    const std::string output = this->ExportToMusicXML();
+    if (output.empty()) return false;
+
+    std::ofstream file(filename);
+    file << output;
+    file.close();
+    return static_cast<bool>(file);
 }
 
 std::string Toolkit::RenderToPAE()
@@ -2084,12 +2111,11 @@ std::string Toolkit::RenderToMIDIJson()
     this->SetMidiDoc();
     this->ResetLogBuffer();
 
-    smf::MidiFile midiFile;
-    std::string output;
+    MIDIBuilder builder(MIDIBuilder::Format::Json);
     assert(m_midiDoc);
-    m_midiDoc->ExportMIDI(&midiFile, &output);
+    builder.Build(*m_midiDoc);
 
-    return output;
+    return builder.ToJson();
 }
 
 std::string Toolkit::RenderToTimemap(const std::string &jsonOptions)
@@ -2212,10 +2238,10 @@ bool Toolkit::RenderToMIDIFile(const std::string &filename)
     this->SetMidiDoc();
     this->ResetLogBuffer();
 
-    smf::MidiFile outputfile;
+    MIDIBuilder builder(MIDIBuilder::Format::Midi);
     assert(m_midiDoc);
-    m_midiDoc->ExportMIDI(&outputfile);
-    outputfile.write(filename);
+    builder.Build(*m_midiDoc);
+    builder.Write(filename);
 
     return true;
 }
@@ -2276,7 +2302,7 @@ int Toolkit::GetPageWithElement(const std::string &xmlId)
 {
     Object *element = m_doc.FindDescendantByID(xmlId);
     if (!element) {
-        LogWarning("Element '%s' not found", xmlId.c_str());
+        LogWarning("Element '{}' not found", xmlId);
         return 0;
     }
     Page *page = vrv_cast<Page *>(element->GetFirstAncestor(PAGE));
@@ -2295,7 +2321,7 @@ int Toolkit::GetTimeForElement(const std::string &xmlId)
     Object *element = m_midiDoc->FindDescendantByID(xmlId);
 
     if (!element) {
-        LogWarning("Element '%s' not found", xmlId.c_str());
+        LogWarning("Element '{}' not found", xmlId);
         return 0;
     }
 
@@ -2345,7 +2371,7 @@ std::string Toolkit::GetTimesForElement(const std::string &xmlId)
     jsonxx::Object o;
 
     if (!element) {
-        LogWarning("Element '%s' not found", xmlId.c_str());
+        LogWarning("Element '{}' not found", xmlId);
         return o.json();
     }
 
@@ -2690,7 +2716,7 @@ std::string Toolkit::GetMIDIValuesForElement(const std::string &xmlId)
     jsonxx::Object o;
 
     if (!element) {
-        LogWarning("Element '%s' not found", xmlId.c_str());
+        LogWarning("Element '{}' not found", xmlId);
         return o.json();
     }
 
@@ -2810,7 +2836,7 @@ std::string Toolkit::ConvertMEIToHumdrum(const std::string &meiData)
     this->LogRedirectStop();
 
     if (!status) {
-        LogError("Error converting MEI data to Humdrum: %s", conversion.str().c_str());
+        LogError("Error converting MEI data to Humdrum: {}", conversion.str());
     }
     this->SetHumdrumBuffer(conversion.str().c_str());
     return conversion.str();
@@ -2880,7 +2906,8 @@ std::string Toolkit::ConvertHumdrumToMIDI(const std::string &humdrumData)
 void Toolkit::SetLocale()
 {
     if (m_options->m_setLocale.GetValue() && !m_previousLocale) {
-        // Required for proper formatting, e.g., in StringFormat (see vrv.cpp)
+        // No longer required for proper formatting, e.g., in StringFormat (see vrv.cpp), since
+        // vsnprintf() was replaced by std::format() which is not locale-dependant unlike the former.
         m_previousLocale = std::locale::global(std::locale::classic());
     }
 }
@@ -2941,10 +2968,10 @@ void Toolkit::LogRuntime() const
         const int minutes = seconds / 60.0;
         if (minutes > 0) {
             seconds -= 60.0 * minutes;
-            LogInfo("Total runtime is %d min %.3f s.", minutes, seconds);
+            LogInfo("Total runtime is {} min {:.3f} s.", minutes, seconds);
         }
         else {
-            LogInfo("Total runtime is %.3f s.", seconds);
+            LogInfo("Total runtime is {:.3f} s.", seconds);
         }
     }
     else {
