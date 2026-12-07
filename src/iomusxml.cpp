@@ -4163,9 +4163,9 @@ void MusicXmlInput::ReadMusicXmlNote(
         }
     }
 
-    // tuplet end
-    pugi::xpath_node tupletEnd = node.select_node("notations/tuplet[@type='stop']");
-    if (tupletEnd) {
+    // Close all tuplets ending on this note, from the innermost out.
+    const size_t tupletStops = node.select_nodes("notations/tuplet[@type='stop']").size();
+    for (size_t i = 0; i < tupletStops; ++i) {
         this->RemoveLastFromStack(TUPLET, layer);
     }
 

@@ -5,7 +5,8 @@
   "scripts": {
     "test:cts": "tsc -p tsconfig.cts.json && node verovio-tests.cjs",
     "test:mts": "tsc -p tsconfig.mts.json && node verovio-tests.mjs",
-    "test": "npm run test:cts && npm run test:mts"
+    "test:musicxml-tuplets": "node musicxml-tuplet-display-types.mjs && node musicxml-nested-tuplets.mjs",
+    "test": "npm run test:cts && npm run test:mts && npm run test:musicxml-tuplets"
   },
   "dependencies": {
     "verovio": "^6.3.0"
